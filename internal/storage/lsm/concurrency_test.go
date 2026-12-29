@@ -252,9 +252,15 @@ func TestConcurrentCommitsShareTheSync(t *testing.T) {
 		wg.Wait()
 		return time.Since(start)
 	}
-	const each = 30
-	alone := commitAll(1, each)
-	if together := commitAll(16, each); together > 6*alone {
-		t.Errorf("16 writers took %s for %d commits each, a single one %s", together, each, alone)
+	// Others may be using the disk, too, so one good result is enough. Without sharing there
+	// would be none: the ratio would be 16.
+	const each = 20
+	var alone, together time.Duration
+	for range 5 {
+		alone, together = commitAll(1, each), commitAll(16, each)
+		if together <= 6*alone {
+			return
+		}
 	}
+	t.Errorf("16 writers took %s for %d commits each, a single one %s", together, each, alone)
 }

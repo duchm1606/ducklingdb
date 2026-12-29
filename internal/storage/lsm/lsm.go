@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
-	"sync/atomic"
 
 	"github.com/duchm1606/ducklingdb/internal/storage"
 )
@@ -42,8 +41,8 @@ type LSMOptions struct {
 // A crash at any point leaves the engine in a consistent state.
 type LSMEngine struct {
 	mu                sync.RWMutex
-	failed            error         // of a write; nothing may be written after it
-	written           atomic.Uint64 // how many writes the WAL has taken
+	failed            error  // of a write; nothing may be written after it
+	written           uint64 // how many writes the WAL has taken
 	syncMu            sync.Mutex
 	synced            uint64 // so many of them are on disk; guarded by syncMu
 	dir               string
@@ -192,8 +191,8 @@ func (e *LSMEngine) writeLocked(entries []Entry) (ticket uint64, err error) {
 		return 0, e.failed
 	}
 	applyEntriesToMemTable(e.mem, entries)
-	ticket = e.written.Add(1)
-	return ticket, e.maybeFlushLocked()
+	e.written++
+	return e.written, e.maybeFlushLocked()
 }
 
 // syncThrough returns once the first n writes are on disk. Whoever gets to call fsync
@@ -204,7 +203,11 @@ func (e *LSMEngine) syncThrough(n uint64) error {
 	if e.synced >= n {
 		return nil
 	}
-	written := e.written.Load()
+	// Some systems block writes to a file while it is being synced. So by now there may be a
+	// queue of writers. By standing in line for the lock, we take them all along.
+	e.mu.Lock()
+	written := e.written
+	e.mu.Unlock()
 	if err := e.wal.Sync(); err != nil {
 		// The kernel may have dropped what it could not write.
 		err = fmt.Errorf("WAL sync: %w", err)
