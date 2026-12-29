@@ -109,7 +109,12 @@ Within a few seconds you'll see gossip log lines in each terminal as nodes excha
 
 Writes are replicated through Raft, so a table created via one node is readable
 through any other. Reads and writes are served by the Raft leader; a REPL
-pointed at a follower follows the redirect automatically.
+pointed at a follower follows the redirect automatically. Give it several
+addresses (`--addr :26257,:26258,:26259`) and it also survives losing the node
+it started from.
+
+Any two of the three nodes are enough to keep serving, including after a full
+restart.
 
 > Note: the cluster runs a single Raft group over the whole keyspace — range splits and a separate leaseholder role are M5 work.
 

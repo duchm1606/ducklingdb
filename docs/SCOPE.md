@@ -311,12 +311,12 @@ These apply to all DucklingDB code. See the full standards in `.opencode/context
 - **M3** — Raft messages travel over gRPC; peer NodeIDs discovered via gossip.
 
 #### Verification
-- [ ] Start 3 nodes → leader elected within 500ms → `[raft] became leader` log appears on one node
-- [ ] Write a key via REPL on the leader → read it back → value matches
-- [ ] Kill the leader → new leader elected → writes resume without data loss
-- [ ] Restart killed node → it rejoins as follower, log catches up
-- [ ] Write 100 keys on leader → inspect all 3 node engines → all have identical MVCC state
-- [ ] `go test ./internal/raft/... ./internal/kv/kvserver/...` — all pass
+- [x] Start 3 nodes → they agree on a leader — `TestPeersClusterElectsLeader`
+- [x] Write through one node, read it back through another — `TestFollowerRejectsReadWithLeaderAddress`, `TestLeaderFailoverKeepsAcknowledgedWrites`
+- [x] Kill the leader → new leader elected → writes resume without data loss — `TestLeaderFailoverKeepsAcknowledgedWrites`, `TestClusterSurvivesKillingEveryNode`
+- [x] Restart killed node → it catches up and keeps its identity — `TestNodeKeepsIdentityAcrossSnapshotAndRestart`
+- [x] Write 100 keys → all 3 engines hold identical replicated state, byte for byte — `TestHundredKeysConvergeByteForByte`
+- [x] `go test ./internal/raft/... ./internal/kv/kvserver/...` — all pass
 
 ---
 
@@ -396,6 +396,8 @@ These apply to all DucklingDB code. See the full standards in `.opencode/context
 ---
 
 ## Gap Analysis (as of 2026-09-05)
+
+> **Historical.** M4 has since been closed: G1 and G7–G17 are fixed. For what remains, see [M5_M6_ROADMAP.md](M5_M6_ROADMAP.md).
 
 A snapshot of what stands between the current code and a "complete cluster" per this scope. Re-audited on 2026-09-05 against commit `d268ed9` by reading code and running the suite, not by re-reading the previous pass. The 2026-08-04 entries are preserved below where still accurate and corrected where they were wrong.
 

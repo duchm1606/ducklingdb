@@ -1,5 +1,7 @@
 # Refactor Debt — ranked (audited 2026-09-05 against `d268ed9`)
 
+> **Status 2026-12-29:** Tiers 0 and 1 are closed, as are D8b, D8c, D9, D9b, D13 and D15 (see "What S8 found" in `M4_CONSENSUS_ROADMAP.md`). Still open: D10, D11, D12 (used once M5 adds ranges), D14, D16, and both Tier 3 items.
+
 Companion to `M4_CONSENSUS_ROADMAP.md`. Every item was found by reading code and running the suite, and cites `file:line`.
 
 **Ranking** is impact × effort, where *impact* is "what breaks, and how quietly", and *effort* is a rough size for a single developer on a learning project.

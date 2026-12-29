@@ -27,7 +27,7 @@ Each step has:
 
 ---
 
-## Step status (updated 2026-09-06)
+## Step status (updated 2026-12-29)
 
 Some of this roadmap has shipped. Recorded here so the document does not keep instructing work that is already committed.
 
@@ -36,15 +36,34 @@ Some of this roadmap has shipped. Recorded here so the document does not keep in
 | S1 — LSM iterator concurrency contract | **Done** | `57f23e3` |
 | S2 — `Replica` owns its engine | **Done** | `e70cb47` |
 | S3 — Raft safety fixes | **Done, except `Entry.Type`** (heartbeat clamp, `leadID`, apply-error split landed; the entry-type field was deliberately left out of scope) | `a13203d`, `e70cb47` |
-| S4 — PreVote + CheckQuorum | **Implemented (uncommitted)** — `MsgPreVote`/`MsgPreVoteResp`, `StatePreCandidate`, lease-suppressed higher-term votes, leader step-down on quorum loss. Raft-level acceptance green: `TestPreVoteDoesNotDisruptLeader` + counterfactuals, 50× and 20× `-race`, 0 fail / 0 data race. E2E gate (`TestSnapshotE2ELaggingFollowerRecovers` 20/20 ±`-v`) deferred to the S4+S6 checkpoint. | — (working tree; Duc/Supervisor commits) |
+| S4 — PreVote + CheckQuorum | **Done** — `MsgPreVote`/`MsgPreVoteResp`, `StatePreCandidate`, lease-suppressed higher-term votes, leader step-down on quorum loss. Raft-level acceptance green: `TestPreVoteDoesNotDisruptLeader` + counterfactuals, 50× and 20× `-race`, 0 fail / 0 data race. E2E gate (`TestSnapshotE2ELaggingFollowerRecovers` 20/20 ±`-v`) deferred to the S4+S6 checkpoint. | `1af6212` |
 | S5 — Collapse to one write path | **Done** | `3e2d55f` |
-| S6 — Snapshot policy + transport sizing | **Implemented (uncommitted), decision C** — auto-snapshot trigger (D3), 64 MiB transport ceiling + loud send errors (D8b/D9), MsgSnap retry so a failed transfer never strands a follower (D8). Checkpoint gate `TestSnapshotE2ELaggingFollowerRecovers` **20/20 plain AND 20/20 `-v`**, recovery asserted via MsgSnap (mutation-verified). The "hold truncation until delivered" guarantee is **deliberately deferred** — same hazard closed via retry; blocked on a storage decoupling with a `Term(compactedIndex)` trap, tracked as `M4_REFACTOR_DEBT.md` D14, `TestTruncationBlockedUntilSnapshotDelivered` is a visible `t.Skip`. | — (working tree; Duc/Supervisor commits) |
+| S6 — Snapshot policy + transport sizing | **Done, decision C** — auto-snapshot trigger (D3), 64 MiB transport ceiling + loud send errors (D8b/D9), MsgSnap retry so a failed transfer never strands a follower (D8). Checkpoint gate `TestSnapshotE2ELaggingFollowerRecovers` **20/20 plain AND 20/20 `-v`**, recovery asserted via MsgSnap (mutation-verified). The "hold truncation until delivered" guarantee is **deliberately deferred** — same hazard closed via retry; blocked on a storage decoupling with a `Term(compactedIndex)` trap, tracked as `M4_REFACTOR_DEBT.md` D14, `TestTruncationBlockedUntilSnapshotDelivered` is a visible `t.Skip`. | `b026839` |
 | S7 — Leader-only reads + typed redirect | **Done** (D-08) — typed `NotLeaderError` (leader id + gossip-resolved address) returned in the same shape by Batch and ExecSQL; leader-only reads (a follower redirects instead of serving stale local state, even when it holds the replicated value); `errReplicaNotReady` unified to `codes.Unavailable` on both paths; redirect-following `internal/client` wired into the REPL. Built on a new real-transport **Peers** cluster harness (`peers_cluster_test.go`) — the first test of the M3↔M4 gRPC seam; MsgPreVote/MsgPreVoteResp confirmed surviving `raft_convert`. | `5a19898`, `dc57d29`, `4d1c25b` |
-| S8 — Verification list over real gRPC | **Not started** | — |
+| S8 — Verification list over real gRPC | **Done** — `internal/server/cluster_test.go` (failover, convergence, identity across snapshot and restart, quorum restart without the seed) and `cmd/ducklingdb/crash_test.go` (SIGKILL every node, twice). Writing it exposed the defects listed under "What S8 found" | branch `close-m4` |
 
 Also landed, from the post-implementation review rather than from a numbered step: `LastIndex` caching (`bb28036`), and a set of correctness fixes to the above (peer-resolution retry, mixed-batch rejection, refcount floor, `Node.Stop` stopping the Replica, snapshot index chosen on the loop).
 
 **Gate methodology (added after the S7/D-08 diagnosis — see `M4_REFACTOR_DEBT.md` D16).** The per-test isolated `-count=N` gates below are necessary but **not sufficient** for Raft/timing steps: a flake that only surfaces under cross-package contention is invisible to any isolated run (proven — `TestFailedSnapshotLeavesFollowerRecoverable` is 20/20 isolated yet failed under `go test ./...`). For S4–S8, acceptance must also include a **repeated full-suite** run (e.g. `go test ./... -count=3`).
+
+### What S8 found
+
+Each of these passed the S1–S7 gates. All are fixed, and each has a test that failed before the fix unless noted.
+
+| Defect | Effect |
+|--------|--------|
+| Snapshots carried node-local keys (node ID, cluster ID, liveness) | A follower that caught up by snapshot came back after its next restart as the leader's NodeID. Local state now lives under `keys.Local` and is excluded by construction |
+| Followers acknowledged and committed up to `lastIndex()` instead of what the message covered | The leader could count a divergent tail towards a quorum |
+| Any overlapping `MsgApp` truncated the log | A delayed duplicate discarded entries already acknowledged |
+| A persisted conflicting suffix was never deleted, and was preferred over the entries replacing it | Overwritten commands could be applied |
+| `votedFor` was cleared on contact from a leader of the same term | A node could vote twice in one term after a restart |
+| Votes and acks from earlier terms were counted | Possible election without a quorum |
+| Proposals were matched to log entries by arrival order (D7) | A client could be told a command succeeded that was never replicated |
+| Leader reads did not confirm leadership | A partitioned leader served stale reads until CheckQuorum fired. Reads now use ReadIndex |
+| Failures to persist Raft state were logged and ignored (D2; listed as fixed under S3, but was not) | The replica now takes itself out of service. No test |
+| Every key written cost two fsyncs on the Ready loop | Heartbeats stalled and healthy leaders were deposed: term 26 after 45 s of ordinary inserts. **This answers D15.** A command is now one atomic batch. Measured, not covered by a test |
+| Members gossiped only with the seed, and waited for every member before starting | Losing the seed early, or restarting two of three nodes, left a live quorum unable to form |
+| Appends after a torn WAL record were unreachable on the next replay; batches could be half replayed | Loss of acknowledged writes on a second crash |
 
 **The two sections below were written against `d268ed9`, before any of that landed.** They are kept as the original audit record; read the table above for current state.
 
