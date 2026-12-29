@@ -243,34 +243,43 @@ func (e *LSMEngine) flushActiveMemTableLocked() error {
 	return e.reloadLevels()
 }
 
-// reloadLevels closes all existing SSTableReaders and reopens them from the
-// current MetaStore snapshot.  Called after every flush or compaction cycle.
+// reloadLevels makes e.levels match the current MetaStore snapshot. Called after every
+// flush or compaction cycle. Files that are still in use stay open. After an error,
+// e.levels is as it was.
 func (e *LSMEngine) reloadLevels() error {
-	e.closeAllReaders()
-
 	meta, err := e.meta.Load()
 	if err != nil {
 		return fmt.Errorf("load metadata: %w", err)
 	}
 
-	e.levels = make([][]*SSTableReader, len(meta.Levels))
-	for i, files := range meta.Levels {
-		e.levels[i] = make([]*SSTableReader, len(files))
-		for j, name := range files {
-			r, err := OpenSSTable(filepath.Join(e.dir, name))
-			if err != nil {
-				// Release everything opened so far and leave e.levels empty
-				// rather than half-populated. The previous hand-unwind left nil
-				// readers in e.levels (nil deref on the next Get or iterator)
-				// and left the slice in place, so a later Close() released the
-				// survivors a second time and drove their refcount negative.
-				e.levels[i] = e.levels[i][:j]
-				e.closeAllReaders()
-				return fmt.Errorf("open %q: %w", name, err)
-			}
-			e.levels[i][j] = r
+	unused := make(map[string]*SSTableReader)
+	for _, level := range e.levels {
+		for _, r := range level {
+			unused[r.path] = r
 		}
 	}
+	var opened []*SSTableReader
+	levels := make([][]*SSTableReader, len(meta.Levels))
+	for i, files := range meta.Levels {
+		for _, name := range files {
+			path := filepath.Join(e.dir, name)
+			r, ok := unused[path]
+			if ok {
+				delete(unused, path)
+			} else {
+				if r, err = OpenSSTable(path); err != nil {
+					closeSSTableReaders(opened)
+					return fmt.Errorf("open %q: %w", name, err)
+				}
+				opened = append(opened, r)
+			}
+			levels[i] = append(levels[i], r)
+		}
+	}
+	for _, r := range unused {
+		_ = r.Close()
+	}
+	e.levels = levels
 	return nil
 }
 
@@ -289,10 +298,7 @@ func (e *LSMEngine) closeAllReaders() {
 func (e *LSMEngine) newMergedIteratorLocked() (storage.Iterator, error) {
 	iters := make([]storage.Iterator, 0, 1+e.totalSSTableCount())
 
-	// Snapshot the active MemTable rather than binding it. The live skiplist
-	// keeps being mutated by Put/Delete after this function returns, and the
-	// iterator outlives the lock we are holding right now.
-	iters = append(iters, e.mem.Snapshot().NewIterator())
+	iters = append(iters, e.mem.NewIterator())
 
 	// Pin every SSTable reader we hand to the iterator, so a concurrent flush
 	// or compaction (which calls reloadLevels → closeAllReaders) cannot close
@@ -406,11 +412,15 @@ func (b *lsmBatch) Delete(key []byte) {
 	})
 }
 
-func (b *lsmBatch) Commit() error {
+func (b *lsmBatch) Commit() error { return b.commit(true) }
+
+func (b *lsmBatch) CommitNoSync() error { return b.commit(false) }
+
+func (b *lsmBatch) commit(sync bool) error {
 	b.engine.mu.Lock()
 	defer b.engine.mu.Unlock()
 
-	if err := b.engine.wal.WriteAll(b.entries); err != nil {
+	if err := b.engine.wal.WriteAll(b.entries, sync); err != nil {
 		return fmt.Errorf("batch WAL write: %w", err)
 	}
 

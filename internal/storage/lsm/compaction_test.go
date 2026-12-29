@@ -216,8 +216,8 @@ func TestCompactor_TombstoneStripped_AtBottomLevel(t *testing.T) {
 	if found || tomb {
 		t.Fatalf("key should be fully gone after bottom-level compaction: found=%v tomb=%v", found, tomb)
 	}
-	if r.count != 0 {
-		t.Fatalf("expected empty SSTable, got %d records", r.count)
+	if n := len(r.offsets) - 1; n != 0 {
+		t.Fatalf("expected empty SSTable, got %d records", n)
 	}
 }
 

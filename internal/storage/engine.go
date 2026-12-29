@@ -82,8 +82,14 @@ type Batch interface {
 	// Delete adds a delete operation to the batch.
 	Delete(key []byte)
 
-	// Commit atomically applies all operations in the batch.
+	// Commit atomically applies all operations in the batch. When it returns, they
+	// are on disk.
 	Commit() error
+
+	// CommitNoSync is like Commit but does not wait for the disk. If the machine
+	// crashes, the batch may be lost, but never without everything committed after
+	// it. So it is safe once any later Commit has returned.
+	CommitNoSync() error
 
 	// Reset clears the batch for reuse.
 	Reset()

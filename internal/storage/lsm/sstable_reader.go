@@ -4,18 +4,23 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"os"
+	"sort"
 	"sync/atomic"
 )
 
 // SSTableReader opens an immutable SSTable file for point lookups and iteration.
+//
+// It reads records in blocks of about sstableBlockSize. In memory, it keeps the first
+// key of each block. So finding a key takes a single read, and iterating over many small
+// records takes few. What it returns are slices of a block, which nobody changes; they
+// stay valid even after the reader has been closed.
 type SSTableReader struct {
 	fp      *os.File
 	path    string
-	offsets []int64
+	offsets []int64 // where each record starts, and at the end, where the last one ends
+	blocks  []sstableBlock
 	bloom   *BloomFilter
-	count   int
 
 	// refs counts live users of this reader. The engine's level set holds one
 	// reference from OpenSSTable; every iterator built over this reader holds
@@ -26,6 +31,12 @@ type SSTableReader struct {
 	// in-flight iterator. Deleting the underlying file is still safe while a
 	// handle is open — POSIX keeps the inode alive until the last fd closes.
 	refs atomic.Int32
+}
+
+// sstableBlock is a run of records that are read together.
+type sstableBlock struct {
+	first, end int // records
+	firstKey   []byte
 }
 
 // Ref pins the reader so its file handle stays open for the caller's lifetime.
@@ -53,259 +64,216 @@ type sstableRecord struct {
 	tombstone bool
 }
 
-// OpenSSTable opens an SSTable, reads the footer, loads the offset index,
-// and loads the bloom filter.
+// OpenSSTable opens an SSTable and reads the footer, the offset index, the bloom filter
+// and the first key of each block.
 func OpenSSTable(path string) (*SSTableReader, error) {
 	fp, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-
-	info, err := fp.Stat()
-	if err != nil {
+	r := &SSTableReader{fp: fp, path: path}
+	if err := r.load(); err != nil {
 		_ = fp.Close()
 		return nil, err
-	}
-	if info.Size() < sstableFooterSize {
-		_ = fp.Close()
-		return nil, fmt.Errorf("sstable too small: %d bytes", info.Size())
-	}
-
-	// Read footer.
-	footer := make([]byte, sstableFooterSize)
-	footerOffset := info.Size() - sstableFooterSize
-	if _, err := fp.ReadAt(footer, footerOffset); err != nil {
-		_ = fp.Close()
-		return nil, err
-	}
-
-	recordCount := binary.LittleEndian.Uint64(footer[0:8])
-	indexOffset := binary.LittleEndian.Uint64(footer[8:16])
-	bloomOffset := binary.LittleEndian.Uint64(footer[16:24])
-	bloomSize := binary.LittleEndian.Uint64(footer[24:32])
-
-	// Load offset index.
-	offsets := make([]int64, recordCount)
-	if recordCount > 0 {
-		if _, err := fp.Seek(int64(indexOffset), io.SeekStart); err != nil {
-			_ = fp.Close()
-			return nil, err
-		}
-
-		buf := make([]byte, 8)
-		for i := 0; i < int(recordCount); i++ {
-			if _, err := io.ReadFull(fp, buf); err != nil {
-				_ = fp.Close()
-				return nil, fmt.Errorf("read offset index: %w", err)
-			}
-			offsets[i] = int64(binary.LittleEndian.Uint64(buf))
-		}
-	}
-
-	// Load bloom filter.
-	var bloom *BloomFilter
-	if bloomSize > 0 {
-		bloomData := make([]byte, bloomSize)
-		if _, err := fp.ReadAt(bloomData, int64(bloomOffset)); err != nil {
-			_ = fp.Close()
-			return nil, fmt.Errorf("read bloom filter: %w", err)
-		}
-		bloom = DecodeBloomFilter(bloomData)
-	}
-
-	r := &SSTableReader{
-		fp:      fp,
-		path:    path,
-		offsets: offsets,
-		bloom:   bloom,
-		count:   int(recordCount),
 	}
 	// The caller (the engine's level set) owns the initial reference.
 	r.refs.Store(1)
 	return r, nil
 }
 
-// readRecordAt reads the record stored at a byte offset.
-//
-// This uses ReadAt rather than Seek+Read deliberately. Seek+Read mutates the
-// shared *os.File's own offset, so two goroutines iterating the same
-// SSTableReader interleave their seek/read pairs and each read part of the
-// other's record — producing keys spliced out of neighbouring values. That
-// corruption is invisible to the Go race detector because the shared state is
-// the OS file offset, not memory. os.File.ReadAt takes the offset explicitly
-// and is safe for concurrent use, which is what the storage.Iterator
-// observation contract requires now that reads and Raft applies overlap.
-func (r *SSTableReader) readRecordAt(offset int64) (*sstableRecord, error) {
-	header := make([]byte, sstableRecordHeaderSize)
-	if _, err := r.fp.ReadAt(header, offset); err != nil {
-		return nil, err
+func (r *SSTableReader) load() error {
+	info, err := r.fp.Stat()
+	if err != nil {
+		return err
 	}
+	if info.Size() < sstableFooterSize {
+		return fmt.Errorf("sstable too small: %d bytes", info.Size())
+	}
+	footer, err := r.read(info.Size()-sstableFooterSize, sstableFooterSize)
+	if err != nil {
+		return err
+	}
+	count := int64(binary.LittleEndian.Uint64(footer[0:8]))
+	indexOffset := int64(binary.LittleEndian.Uint64(footer[8:16]))
+	bloomOffset := int64(binary.LittleEndian.Uint64(footer[16:24]))
+	bloomSize := int64(binary.LittleEndian.Uint64(footer[24:32]))
 
-	klen := binary.LittleEndian.Uint32(header[0:4])
-	vlen := binary.LittleEndian.Uint32(header[4:8])
-	tombstone := header[8] == 1
+	index, err := r.read(indexOffset, 8*count)
+	if err != nil {
+		return fmt.Errorf("read offset index: %w", err)
+	}
+	r.offsets = make([]int64, 0, count+1)
+	for ; len(index) > 0; index = index[8:] {
+		r.offsets = append(r.offsets, int64(binary.LittleEndian.Uint64(index)))
+	}
+	r.offsets = append(r.offsets, indexOffset)
 
-	key := make([]byte, klen)
-	if klen > 0 {
-		if _, err := r.fp.ReadAt(key, offset+sstableRecordHeaderSize); err != nil {
-			return nil, err
+	if bloomSize > 0 {
+		data, err := r.read(bloomOffset, bloomSize)
+		if err != nil {
+			return fmt.Errorf("read bloom filter: %w", err)
 		}
+		r.bloom = DecodeBloomFilter(data)
 	}
 
-	value := make([]byte, vlen)
-	if vlen > 0 {
-		if _, err := r.fp.ReadAt(value, offset+sstableRecordHeaderSize+int64(klen)); err != nil {
-			return nil, err
+	for first := 0; first < int(count); {
+		end := first + 1
+		for end < int(count) && r.offsets[end+1]-r.offsets[first] <= sstableBlockSize {
+			end++
 		}
+		header, err := r.read(r.offsets[first], sstableRecordHeaderSize)
+		if err != nil {
+			return err
+		}
+		key, err := r.read(r.offsets[first]+sstableRecordHeaderSize, int64(binary.LittleEndian.Uint32(header)))
+		if err != nil {
+			return err
+		}
+		r.blocks = append(r.blocks, sstableBlock{first: first, end: end, firstKey: key})
+		first = end
 	}
-
-	return &sstableRecord{
-		key:       key,
-		value:     value,
-		tombstone: tombstone,
-	}, nil
+	return nil
 }
 
-// Get performs a binary search over the record offsets and returns the value for key.
-// Returns (value, found, tombstone, error). When found is true and tombstone is true,
-// the key exists as a deletion marker and must shadow older values.
+// read uses ReadAt because, unlike Seek and Read, that is safe for concurrent use.
+func (r *SSTableReader) read(offset, size int64) ([]byte, error) {
+	if size < 0 {
+		return nil, fmt.Errorf("sstable %s is damaged", r.path)
+	}
+	buf := make([]byte, size)
+	_, err := r.fp.ReadAt(buf, offset)
+	return buf, err
+}
+
+// blockFor returns the only block that can contain key, or -1.
+func (r *SSTableReader) blockFor(key []byte) int {
+	return sort.Search(len(r.blocks), func(i int) bool { return bytes.Compare(r.blocks[i].firstKey, key) > 0 }) - 1
+}
+
+func (r *SSTableReader) readBlock(b int) ([]byte, error) {
+	start := r.offsets[r.blocks[b].first]
+	return r.read(start, r.offsets[r.blocks[b].end]-start)
+}
+
+// record returns record i, which is part of block b with the content data.
+func (r *SSTableReader) record(b int, data []byte, i int) sstableRecord {
+	data = data[r.offsets[i]-r.offsets[r.blocks[b].first]:]
+	keyEnd := sstableRecordHeaderSize + int(binary.LittleEndian.Uint32(data[0:4]))
+	valueEnd := keyEnd + int(binary.LittleEndian.Uint32(data[4:8]))
+	return sstableRecord{
+		key:       data[sstableRecordHeaderSize:keyEnd:keyEnd],
+		value:     data[keyEnd:valueEnd:valueEnd],
+		tombstone: data[8] == 1,
+	}
+}
+
+// search returns the first record in block b with a key not less than key, or the one
+// after the block.
+func (r *SSTableReader) search(b int, data, key []byte) int {
+	first, end := r.blocks[b].first, r.blocks[b].end
+	return first + sort.Search(end-first, func(i int) bool {
+		return bytes.Compare(r.record(b, data, first+i).key, key) >= 0
+	})
+}
+
+// Get returns the value for key as (value, found, tombstone, error). When found is true
+// and tombstone is true, the key exists as a deletion marker and must shadow older
+// values.
 //
-// If the SSTable has a bloom filter, it is checked first. A "definitely not"
-// result skips the binary search entirely.
+// The bloom filter is checked first. A "definitely not" result saves the read.
 func (r *SSTableReader) Get(key []byte) ([]byte, bool, bool, error) {
 	if r.bloom != nil && !r.bloom.MayContain(key) {
 		return nil, false, false, nil
 	}
-
-	left := 0
-	right := len(r.offsets) - 1
-
-	for left <= right {
-		mid := left + (right-left)/2
-		record, err := r.readRecordAt(r.offsets[mid])
-		if err != nil {
-			return nil, false, false, err
-		}
-
-		cmp := bytes.Compare(record.key, key)
-		if cmp == 0 {
-			if record.tombstone {
+	b := r.blockFor(key)
+	if b < 0 {
+		return nil, false, false, nil
+	}
+	data, err := r.readBlock(b)
+	if err != nil {
+		return nil, false, false, err
+	}
+	if i := r.search(b, data, key); i < r.blocks[b].end {
+		if rec := r.record(b, data, i); bytes.Equal(rec.key, key) {
+			if rec.tombstone {
 				return nil, true, true, nil
 			}
-			return record.value, true, false, nil
-		}
-
-		if cmp < 0 {
-			left = mid + 1
-		} else {
-			right = mid - 1
+			return rec.value, true, false, nil
 		}
 	}
-
 	return nil, false, false, nil
 }
 
-// SSTableIterator:
-// The SSTable does not keep all keys in memory. Instead, the file itself is the
-// sorted structure, and `offsets[i]` tells us where the i-th sorted record lives
-// on disk. That is enough for two important operations:
-//  1. Binary search: probe offsets[mid], read that record's key, compare, then
-//     move left or right.
-//  2. Iteration: keep a current index into `offsets`, read the record at that
-//     position, and move forward/backward by changing the index.
+// SSTableIterator iterates over the records of an SSTable, including tombstones. It
+// remembers the block it is in, and the index of the record.
 //
-// We need this iterator because SSTables are not only used for point lookups.
-// They are also inputs to range scans, merge iteration, and later compaction.
-// The iterator lets the SSTable participate in the same ordered traversal model
-// as the MemTable, without loading the entire table into memory.
-
+// If the file cannot be read it panics: going on without the records in it would
+// silently bring back old values, or lose data in a compaction.
 type SSTableIterator struct {
 	reader *SSTableReader
 	index  int
-	record *sstableRecord
+	block  int // -1 if none has been read
+	data   []byte
+	record sstableRecord
+	valid  bool
 }
 
 func (r *SSTableReader) NewIterator() *SSTableIterator {
-	return &SSTableIterator{reader: r, index: -1}
+	return &SSTableIterator{reader: r, index: -1, block: -1}
 }
 
-func (it *SSTableIterator) loadRecord() bool {
-	if it.index < 0 || it.index >= len(it.reader.offsets) {
-		it.record = nil
-		return false
+func (it *SSTableIterator) enter(block int) {
+	if it.block == block {
+		return
 	}
-
-	record, err := it.reader.readRecordAt(it.reader.offsets[it.index])
+	data, err := it.reader.readBlock(block)
 	if err != nil {
-		it.record = nil
+		panic(fmt.Errorf("lsm: read %s: %w", it.reader.path, err))
+	}
+	it.block, it.data = block, data
+}
+
+// moveTo loads the record with the given index, if there is one.
+func (it *SSTableIterator) moveTo(index int) bool {
+	r := it.reader
+	last := len(r.offsets) - 1
+	it.index = min(max(index, -1), last)
+	it.valid = it.index >= 0 && it.index < last
+	if !it.valid {
 		return false
 	}
-
-	it.record = record
+	block := it.block
+	if block < 0 || index < r.blocks[block].first || index >= r.blocks[block].end {
+		block = sort.Search(len(r.blocks), func(i int) bool { return r.blocks[i].end > index })
+	}
+	it.enter(block)
+	it.record = r.record(block, it.data, index)
 	return true
 }
 
 func (it *SSTableIterator) Seek(key []byte) bool {
-	left := 0
-	right := len(it.reader.offsets)
-
-	for left < right {
-		mid := left + (right-left)/2
-		record, err := it.reader.readRecordAt(it.reader.offsets[mid])
-		if err != nil {
-			it.index = -1
-			it.record = nil
-			return false
-		}
-
-		if bytes.Compare(record.key, key) < 0 {
-			left = mid + 1
-		} else {
-			right = mid
-		}
+	block := it.reader.blockFor(key)
+	if block < 0 {
+		return it.moveTo(0)
 	}
-
-	it.index = left
-	return it.loadRecord()
+	it.enter(block)
+	return it.moveTo(it.reader.search(block, it.data, key))
 }
 
-func (it *SSTableIterator) Next() bool {
-	if it.index < 0 {
-		it.index = 0
-	} else {
-		it.index++
-	}
-
-	return it.loadRecord()
-}
+func (it *SSTableIterator) Next() bool { return it.moveTo(it.index + 1) }
 
 func (it *SSTableIterator) Prev() bool {
 	if it.index < 0 {
-		it.index = len(it.reader.offsets) - 1
-	} else {
-		it.index--
+		return it.moveTo(len(it.reader.offsets) - 2)
 	}
-
-	return it.loadRecord()
+	return it.moveTo(it.index - 1)
 }
 
-func (it *SSTableIterator) Valid() bool {
-	return it.record != nil
-}
-
-func (it *SSTableIterator) Key() []byte {
-	return it.record.key
-}
-
-func (it *SSTableIterator) Value() []byte {
-	return it.record.value
-}
-
-func (it *SSTableIterator) IsTombstone() bool {
-	return it.record.tombstone
-}
-
-func (it *SSTableIterator) Close() {}
+func (it *SSTableIterator) Valid() bool       { return it.valid }
+func (it *SSTableIterator) Key() []byte       { return it.record.key }
+func (it *SSTableIterator) Value() []byte     { return it.record.value }
+func (it *SSTableIterator) IsTombstone() bool { return it.record.tombstone }
+func (it *SSTableIterator) Close()            {}
 
 // Close releases the engine's reference to this reader.
 //

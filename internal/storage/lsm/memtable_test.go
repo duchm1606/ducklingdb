@@ -2,6 +2,12 @@ package lsm
 
 import (
 	"bytes"
+	"fmt"
+	"maps"
+	"math/rand/v2"
+	"slices"
+	"strconv"
+	"sync"
 	"testing"
 )
 
@@ -239,18 +245,66 @@ func TestMemTableSize(t *testing.T) {
 		t.Fatalf("Size() after second Put = %d, want %d", got, want)
 	}
 
+	// The old versions are still there, for iterators that can see them.
 	m.Put([]byte("a"), []byte("333"))
-	if got, want := m.Size(), 8; got != want {
+	if got, want := m.Size(), 10; got != want {
 		t.Fatalf("Size() after overwrite = %d, want %d", got, want)
 	}
 
 	m.Delete([]byte("a"))
-	if got, want := m.Size(), 5; got != want {
+	if got, want := m.Size(), 11; got != want {
 		t.Fatalf("Size() after Delete(a) = %d, want %d", got, want)
 	}
 
 	m.Delete([]byte("ghost"))
-	if got, want := m.Size(), 10; got != want {
+	if got, want := m.Size(), 16; got != want {
 		t.Fatalf("Size() after Delete(ghost) = %d, want %d", got, want)
 	}
+}
+
+// Each iterator must keep returning what was there when it was created, forwards and
+// backwards, while a writer goes on. The race detector watches this, too.
+func TestMemTableIteratorsAreSnapshots(t *testing.T) {
+	t.Parallel()
+
+	m := NewMemTable()
+	model := make(map[string]string)
+	var wg sync.WaitGroup
+	for range 200 {
+		for range 20 {
+			key := fmt.Sprintf("%02d", rand.IntN(60))
+			if rand.IntN(4) == 0 {
+				m.Delete([]byte(key))
+				model[key] = "deleted"
+			} else {
+				value := strconv.Itoa(rand.Int())
+				m.Put([]byte(key), []byte(value))
+				model[key] = value
+			}
+		}
+		it, want := m.NewIterator(), maps.Clone(model)
+		wg.Go(func() {
+			keys := slices.Sorted(maps.Keys(want))
+			check := func(i int, ok bool) {
+				if ok != (i >= 0 && i < len(keys)) {
+					t.Errorf("position %d of %d: valid = %v", i, len(keys), ok)
+				} else if ok {
+					got := string(it.Value())
+					if it.IsTombstone() {
+						got = "deleted"
+					}
+					if string(it.Key()) != keys[i] || got != want[keys[i]] {
+						t.Errorf("got %s = %s, want %s = %s", it.Key(), got, keys[i], want[keys[i]])
+					}
+				}
+			}
+			for i, ok := 0, it.Seek(nil); i <= len(keys); i, ok = i+1, it.Next() {
+				check(i, ok)
+			}
+			for i, ok := len(keys)-1, it.Seek([]byte(keys[len(keys)-1])); i >= -1; i, ok = i-1, it.Prev() {
+				check(i, ok)
+			}
+		})
+	}
+	wg.Wait()
 }

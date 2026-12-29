@@ -334,7 +334,7 @@ func TestWALBatchIsAtomic(t *testing.T) {
 		t.Fatal(err)
 	}
 	batch := []Entry{{Key: []byte("a"), Value: []byte("1")}, {Key: []byte("b"), Op: OpDelete}, {Key: []byte("c"), Value: []byte("3")}}
-	if err := wal.WriteAll(batch); err != nil {
+	if err := wal.WriteAll(batch, true); err != nil {
 		t.Fatal(err)
 	}
 	wal.Close()

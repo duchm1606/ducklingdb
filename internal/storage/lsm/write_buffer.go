@@ -67,7 +67,7 @@ func (w *WriteBuffer) NewIterator() (storage.Iterator, error) {
 		return nil, err
 	}
 	return NewDeletedFilterIterator(NewMergeIterator(
-		[]storage.Iterator{w.mem.Snapshot().NewIterator(), base})), nil
+		[]storage.Iterator{w.mem.NewIterator(), base})), nil
 }
 
 // NewBatch returns a batch that commits into the buffer.
@@ -95,5 +95,7 @@ func (b *bufferBatch) Commit() error {
 	applyEntriesToMemTable(b.buf.mem, b.entries)
 	return nil
 }
+
+func (b *bufferBatch) CommitNoSync() error { return b.Commit() }
 
 func (b *bufferBatch) Reset() { b.entries = b.entries[:0] }

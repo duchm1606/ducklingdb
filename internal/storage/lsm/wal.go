@@ -36,11 +36,12 @@ func OpenWAL(path string) (*WAL, error) {
 }
 
 // Append writes an encoded entry to the end of the WAL and fsyncs it.
-func (w *WAL) Append(entry *Entry) error {
-	if _, err := w.fp.Write(entry.Encode()); err != nil {
+func (w *WAL) Append(entry *Entry) error { return w.append(entry, true) }
+
+func (w *WAL) append(entry *Entry, sync bool) error {
+	if _, err := w.fp.Write(entry.Encode()); err != nil || !sync {
 		return err
 	}
-
 	return w.fp.Sync()
 }
 
@@ -86,9 +87,9 @@ func (w *WAL) ReadAll() ([]Entry, error) {
 	}
 }
 
-// WriteAll appends entries as one atomic record with a single fsync: after a
-// crash, replay yields all of them or none.
-func (w *WAL) WriteAll(entries []Entry) error {
+// WriteAll appends entries as one atomic record: after a crash, replay yields all of
+// them or none. If sync is false, that may also be none after WriteAll has returned.
+func (w *WAL) WriteAll(entries []Entry, sync bool) error {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -96,7 +97,7 @@ func (w *WAL) WriteAll(entries []Entry) error {
 	for i := range entries {
 		encoded = append(encoded, entries[i].Encode()...)
 	}
-	return w.Append(&Entry{Op: opBatch, Value: encoded})
+	return w.append(&Entry{Op: opBatch, Value: encoded}, sync)
 }
 
 // decodeBatch splits the value of an opBatch record. The record's own checksum

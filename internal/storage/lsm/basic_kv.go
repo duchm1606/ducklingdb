@@ -114,14 +114,14 @@ type lockingIterator struct {
 	mu    *sync.RWMutex
 }
 
-func (it *lockingIterator) Seek(key []byte) bool  { return it.inner.Seek(key) }
-func (it *lockingIterator) Next() bool             { return it.inner.Next() }
-func (it *lockingIterator) Prev() bool             { return it.inner.Prev() }
-func (it *lockingIterator) Valid() bool             { return it.inner.Valid() }
-func (it *lockingIterator) Key() []byte             { return it.inner.Key() }
-func (it *lockingIterator) Value() []byte           { return it.inner.Value() }
-func (it *lockingIterator) IsTombstone() bool       { return it.inner.IsTombstone() }
-func (it *lockingIterator) Close()                  { it.inner.Close(); it.mu.RUnlock() }
+func (it *lockingIterator) Seek(key []byte) bool { return it.inner.Seek(key) }
+func (it *lockingIterator) Next() bool           { return it.inner.Next() }
+func (it *lockingIterator) Prev() bool           { return it.inner.Prev() }
+func (it *lockingIterator) Valid() bool          { return it.inner.Valid() }
+func (it *lockingIterator) Key() []byte          { return it.inner.Key() }
+func (it *lockingIterator) Value() []byte        { return it.inner.Value() }
+func (it *lockingIterator) IsTombstone() bool    { return it.inner.IsTombstone() }
+func (it *lockingIterator) Close()               { it.inner.Close(); it.mu.RUnlock() }
 
 // NewBatch creates a write batch that amortizes the WAL fsync cost.
 func (kv *BasicKV) NewBatch() storage.Batch {
@@ -148,11 +148,15 @@ func (b *basicBatch) Delete(key []byte) {
 	})
 }
 
-func (b *basicBatch) Commit() error {
+func (b *basicBatch) Commit() error { return b.commit(true) }
+
+func (b *basicBatch) CommitNoSync() error { return b.commit(false) }
+
+func (b *basicBatch) commit(sync bool) error {
 	b.kv.mu.Lock()
 	defer b.kv.mu.Unlock()
 
-	if err := b.kv.wal.WriteAll(b.entries); err != nil {
+	if err := b.kv.wal.WriteAll(b.entries, sync); err != nil {
 		return fmt.Errorf("batch WAL write: %w", err)
 	}
 
