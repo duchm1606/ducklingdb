@@ -310,7 +310,7 @@ These apply to all DucklingDB code. See the full standards in `.opencode/context
 | M4.7 | **Apply layer** | Committed `Entry.Data` is a serialized `BatchRequest`. `applyEntry` deserializes and executes it against the local MVCC engine using `clock.Now()`. No-op entries (empty data, produced on election) are skipped. | `internal/kv/kvserver` |
 | M4.8 | **Write path through Raft** | Client write → `Replica.Propose(encodedBatch)` → Raft replication → quorum commit → applied on all replicas → response to client. Replaces the current direct-MVCC write path. | `internal/kv/kvserver` |
 | M4.9 | **Leader-only reads** | Non-leaders return an error with the leader's node ID. The caller retries against the leader's address (learned via gossip). | `internal/kv/kvserver` |
-| M4.10 | **Fixed membership startup** | `NodeConfig.Peers []string` lists all cluster addresses. On boot, node waits for all peers in gossip, maps addresses to NodeIDs, constructs `RawNode` with the full peer list. | `internal/server` |
+| M4.10 | **Fixed membership startup** | `NodeConfig.Peers []string` lists all cluster addresses. On boot, node waits for all peers in gossip, maps addresses to NodeIDs, constructs `RawNode` with the full peer list. Superseded by M5.10: the first node starts alone, and the others get their replicas when they join. | `internal/server` |
 
 #### Dependencies
 - **M1** — log entries and HardState stored in LSM engine; applied entries write to MVCC.
@@ -347,7 +347,7 @@ These apply to all DucklingDB code. See the full standards in `.opencode/context
 | M5.7 | **Lock table** | Per-range structure tracking longer-lived locks held by in-progress transactions. When a request encounters a lock held by another transaction, it enters a wait queue. Uses an interval data structure for efficient key-range overlap queries. | `internal/kv/kvserver/concurrency` |
 | M5.8 | **Intent resolution** | When a reader/writer encounters a write intent: (a) if owning txn is committed → resolve by removing intent flag; (b) if owning txn is aborted → remove the intent entirely; (c) if txn is in-progress → apply conflict resolution rules from M2. | `internal/kv/kvserver/concurrency` |
 | M5.9 | **Async intent resolution** | After a transaction commits, a background goroutine resolves all intents. This is best-effort — if the coordinator crashes, intents are resolved lazily when encountered by future readers/writers. | `internal/kv/txncoord` |
-| M5.10 | **Rebalancer (basic)** | Background goroutine that monitors store stats via gossip. When a store's replica count or disk usage is significantly above the cluster mean, it moves replicas to underloaded stores. | `internal/kv/kvserver/allocator` |
+| M5.10 | **Rebalancer (basic)** | Background goroutine that monitors store stats via gossip. When a store's replica count or disk usage is significantly above the cluster mean, it moves replicas to underloaded stores. As built, it goes by the number of replicas and of leaders, and also replaces those on dead nodes. | `internal/kv/placement` |
 
 #### Dependencies
 - **M2** — single-node transaction logic (conflict resolution, SI/SSI) is reused.
@@ -355,14 +355,13 @@ These apply to all DucklingDB code. See the full standards in `.opencode/context
 - **M4** — ranges, leases, and Raft. Multi-range transactions route through leaseholders.
 
 #### Verification
-- [ ] Bank transfer test: debit account A (range 1, node 1), credit account B (range 2, node 2) — atomic. Crash mid-transfer → either both succeed or neither does.
-- [ ] 50 concurrent cross-range transactions on overlapping keys → no serializability violations
+- [x] Bank transfer test: debit account A (range 1, node 1), credit account B (range 2, node 2) — atomic. Crash mid-transfer → either both succeed or neither does (`TestTransfersKeepTheirSumWhileLeadersGoDown`)
+- [x] Concurrent cross-range transactions on overlapping keys → no serializability violations, also while ranges are split and move to other nodes (`TestHistoryIsSerializable`)
+- [x] Kill a node, add a fresh one → each range has three replicas again, and the cluster survives the loss of another node (`TestNewNodeReplacesALostOne`, and with real processes `TestClusterSurvivesKillingEveryNode`)
 - [x] Transaction coordinator crashes after commit but before intent resolution → intents are resolved lazily by subsequent readers (`TestIntentsOfCommittedTransactionAreResolvedByReaders`)
 - [x] Two transactions with overlapping key spans are correctly serialized by the latch manager (no data races)
 - [x] Lock table correctly queues a waiting transaction and wakes it when the blocking transaction commits
 - [x] `go test ./internal/kv/txncoord/... ./internal/kv/kvserver/concurrency/...` — all pass
-
-The first two need ranges. Until then `TestTransfersKeepTheirSumWhileLeadersGoDown` does the same on a single range: clients of all three nodes, one leader after another stopped.
 
 ---
 
@@ -425,10 +424,10 @@ A snapshot of what stands between the current code and a "complete cluster" per 
 | # | Gap | Milestone | Evidence in code (verified 2026-09-05) |
 |---|-----|-----------|------------------|
 | G1 | **Leader-only reads + request routing** (M4.9) | M4 | **Still open, and the 2026-08-04 description understated it.** Reads: `internal/sql/executor/executor.go:44` states outright "Reads (SELECT) always use the local engine"; `executor.go:220,229` call `MVCCGet`/`MVCCScan` on the local engine with no leader check. Writes: the `Batch` gRPC endpoint at `internal/server/node.go:341` calls `s.batch.Batch(...)` directly, **bypassing Raft entirely** — so this is not only a stale-read gap, it is an unreplicated-write gap. The only leader checks are `node.go:360` (SQL path) and `replica.go:94`, and **neither returns a routable address**, so no caller can actually redirect |
-| G2 | **Dynamic membership (ConfChange)** | beyond M4 per this scope; required for a survivable cluster | Still open. Zero matches for `ConfChange`/`AddNode`/`RemoveNode` in the tree. **Correction to the 2026-08-04 entry**, which said "the catch-up mechanism for a joining node is ready, only the join path is missing": (a) snapshot delivery is the flaky path above, so it is not "ready"; (b) `raft.Entry` (`internal/raft/message.go:51`) carries only `Term, Index, Data` — there is **no entry type field**, and neither does the `RaftEntry` proto (`internal/proto/raft.proto`). A ConfChange is not representable today. `applyEntry` (`replica.go:291`) assumes every non-empty entry is a `BatchRequest` |
+| G2 | **Dynamic membership (ConfChange)** | beyond M4 per this scope; required for a survivable cluster | **Closed 2026-12-30** |
 | G3 | **Ranges: descriptors, meta1/meta2, splits/merges, leases** | M5 | **Closed 2026-12-30**, except for merges. There are no leases, because ReadIndex does without them, and one level of index instead of two. See [M5_M6_ROADMAP.md](M5_M6_ROADMAP.md) |
 | G4 | **Distributed transactions: TxnCoordSender, heartbeating, latch manager, lock table** | M5 | **Closed 2026-12-30** |
-| G5 | **Up-replication + rebalancer** (M5.10) | M5 | Still open, accurate. Liveness detects a dead node (`internal/kv/kvserver/liveness/`), nothing re-replicates |
+| G5 | **Up-replication + rebalancer** (M5.10) | M5 | **Closed 2026-12-30** |
 | G6 | **SQL completeness + pgwire** (M6) | M6 | **Closed 2026-12-29** |
 
 ### New gaps found in the 2026-09-05 pass
@@ -474,7 +473,7 @@ Any plan that treats "close M4" as including ConfChange and Ranges+leases is the
 
 ### Stretch (beyond this scope, ranked by learning value)
 
-1. **ConfChange + up-replication** — completes the survivability story (kill a node → add a fresh one → cluster self-heals); pairs with the already-implemented snapshots (G2 + G5)
+1. **ConfChange + up-replication** (done) — completes the survivability story (kill a node → add a fresh one → cluster self-heals); pairs with the already-implemented snapshots (G2 + G5)
 2. **Follower reads / closed timestamps** — the classic consistency-vs-latency trade-off
 3. **Simple `EXPLAIN`** — forces a real (if minimal) planning stage
 

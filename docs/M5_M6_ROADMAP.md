@@ -1,14 +1,15 @@
-# M5 + M6 — What is left for a complete system
+# M5 + M6 — From consensus to a complete system
 
-Written 2026-12-29, after closing M4, by reading the code and probing a running cluster. Updated when steps 1 to 4 were finished. Feature IDs refer to `SCOPE.md`.
+Written 2026-12-29, after closing M4, by reading the code and probing a running cluster. Updated as the steps were finished; all of them are. Feature IDs refer to `SCOPE.md`.
 
 ## Where the code stands
 
 - **Transactions are replicated** (step 1). `Node.DB().Run` executes a function in a transaction, coordinated by that node. Everything goes through `kvserver.Replica.Send`, the only way to read or change replicated state.
 - **SQL runs on them** (steps 2 and 3). Every node serves PostgreSQL clients. A client's session holds its open transaction, if any, and each statement becomes a tree of plan nodes that read through that transaction.
-- **Data is divided into ranges** (step 4). Each is a Raft group of its own. All of them have the same fixed list of members.
+- **Data is divided into ranges** (step 4). Each is a Raft group of its own.
+- **The members of a range change** (step 5). When a node is lost, others get replicas in its place. When one is added, it gets its share.
 
-## Two gaps in SCOPE.md itself
+## Two gaps that SCOPE.md had
 
 1. **Ranges have no feature IDs.** M5 lists its dependency as "M4 — ranges, leases, and Raft", but M4 excludes ranges and leases. Descriptors, the meta index, multi-Raft and splits belong to no milestone.
 2. **The rebalancer (M5.10) needs membership changes**, which M4 excludes and M5 does not list. It also has nothing to do on three nodes with three replicas; it takes a fourth node to see it work.
@@ -25,7 +26,7 @@ Transactions and SQL come before ranges. After step 3 the system can be tried en
 | 2. SQL on transactions — **done** | Statements run through the KV API in a transaction. Typed row and key encoding, constraint and type checks, sessions with `BEGIN/COMMIT/ROLLBACK`. Projection, filter, sort, limit, aggregates, joins, `DROP TABLE` | M6.4–9 | No statement returns a wrong answer or ignores a part of itself; the SCOPE M6 list passes |
 | 3. pgwire — **done** | Startup, simple query, error codes | M6.10 | `psql` connects and runs the M6 list |
 | 4. Ranges — **done** | Range descriptors and an index of them, one Raft group per range, per-range snapshots, splits, routing with a range cache | M5.4, gap 1 | Step 1's test with the accounts on different ranges, during splits |
-| 5. Elasticity | Membership changes, up-replication, rebalancer, NodeID allocation through Raft (today only node 1 can admit a node) | M5.10, gap 2 | Kill a node, add a fresh one, replica count recovers by itself |
+| 5. Elasticity — **done** | Membership changes, up-replication, rebalancer, NodeID allocation through Raft | M5.10, gap 2 | Kill a node, add a fresh one, replica count recovers by itself |
 
 M6.1–3 (lexer, parser, AST) are covered by the `postgresql-parser` dependency already in use.
 
@@ -47,6 +48,18 @@ M6.1–3 (lexer, parser, AST) are covered by the `postgresql-parser` dependency 
 - **The router** (`internal/kv/router`) divides batches by range, sends the parts at the same time, and keeps what it has learned. The part that ends a transaction goes last.
 - **A transaction's record is on the range of its first write.** The commit resolves the intents there in the same command, and the others afterwards. Only if an intent has to move to a later timestamp does the client wait for that.
 
+## How membership works
+
+- **A change of members is a command like any other**, not a special kind of log entry. It changes the descriptor, and each replica goes over to the new members when it has applied it. For that to be safe, only one voter changes at a time, and a new leader first applies what it found in its log (`raft.RawNode.SetMembers` says why this suffices).
+- **A new replica starts as a learner.** It gets a snapshot and all entries, but has no vote. It is promoted when it keeps up. So a range never waits for a replica that has no data yet.
+- **Every replica has an ID that is never used again.** A node that left a range and comes back is a new member. Messages for the old one are dropped, so it cannot be held to promises that were made by another.
+- **Whoever leads a range takes care of its members** (`internal/kv/placement`), in small steps that each leave the range in order: add a learner, promote it, remove the surplus replica. The next step only depends on the descriptor and on which nodes are there, so any later leader goes on where one has stopped.
+- **A replica on a dead node is only given up when there is a node to replace it.** Two replicas on three nodes would be worse than three of which one is down.
+- **A replica learns of its removal from the index.** The others may not tell it, because they no longer talk to it. It keeps its vote until then, as they may still need that to elect the leader who is to remove it.
+- **For the sake of balance, one node moves replicas at a time.** The nodes take turns by the clock. Otherwise all of them would send something to an idle node at the same moment.
+- **A node is told its ID by any member**, which takes it from a counter in the first range. The ID and that of the cluster are the first things that a node stores. Calls between nodes name the cluster, and those from another one are refused.
+- **Node addresses come through gossip** and are kept on disk. So after a full outage, any quorum of nodes finds together, also without the first one.
+
 ## How SQL works
 
 - **A statement outside of `BEGIN` is a function passed to `DB.Run`.** After a conflict it is repeated without the client noticing, so its result is only sent once it has been committed. In a transaction the client has opened, a conflict is an error with SQLSTATE 40001. Such a transaction takes precedence over those that can be repeated.
@@ -57,9 +70,13 @@ M6.1–3 (lexer, parser, AST) are covered by the `postgresql-parser` dependency 
 
 - **All rows of a result are in memory**, on the gateway and in both sort and join. There is no spilling to disk.
 - **An `UPDATE` does not lock the row while reading it.** Under contention the losers start over. Eight clients on one row achieve what one client does.
+- **A transaction can lose again and again.** Every attempt starts from nothing, and a higher priority only helps against locks, not if somebody has changed what it read. With 25 clients on 12 keys and an overloaded machine, some took more than 30 attempts. Keeping the locks from one attempt to the next would give everyone a turn.
 - **Ranges are never merged**, and the index has a single level. The first range cannot be split below the user's keys, so it holds the entire index.
 - **MVCC garbage is never collected.** `MVCCGarbageCollect` has no caller, and as written it would drop the version that is visible at the threshold.
 - **Some transaction records stay**, about 100 bytes each: those of transactions that lost an answer, and those that somebody else created anew by looking into a transaction that had just ended.
+- **A dead node stays on the list of nodes** forever. There is no command to take a live node out of service, either; stop it, and wait until its replicas have been replaced.
+- **Replicas are counted, not weighed.** The rebalancer knows neither their size nor how busy they are.
+- **Always three replicas**, not configurable. With one or two nodes there is only one, as two would be more fragile than one.
 - An SQL statement that writes costs two rounds of Raft, one for its writes and one for the commit: about 14 ms on a single node, most of it `fsync`. Sending the commit along with the last write would save one of them.
 
 ## Carried over from M4

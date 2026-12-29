@@ -77,80 +77,60 @@ There is no authentication and no encryption. Whoever can reach the ports has fu
 
 Everything else is an error, never silently ignored: secondary indexes, `UNIQUE`, `DEFAULT`, `CHECK`, foreign keys, `ALTER TABLE`, `RETURNING`, `ON CONFLICT`, `UNION`, `WITH`, window functions, subqueries in expressions, dates and decimals. Prepared statements and parameters are missing, too. Most drivers use them by default but have a setting for the "simple query protocol".
 
-### Multi-node cluster (gossip + Raft)
+### A cluster
 
-Open three terminals. Each node needs its own data directory.
-
-Two flags drive cluster membership, and they do different jobs:
-
-- `--join` seeds **gossip** — how a node discovers its peers' liveness and descriptors.
-- `--peers` defines the **Raft group** — the full list of member addresses, *including the node's own*, identical on every node. Omit it and the node forms a single-node Raft group that replicates nothing.
-
-**Terminal 1 — bootstrap node**
+Open three terminals. The first node founds the cluster, and the others join it. After that, they are all alike.
 
 ```bash
-./bin/ducklingdb start --addr :26257 --data /tmp/duck1 \
-  --peers :26257,:26258,:26259
+./bin/ducklingdb start --addr :26257 --data /tmp/duck1
+./bin/ducklingdb start --addr :26258 --data /tmp/duck2 --join :26257
+./bin/ducklingdb start --addr :26259 --data /tmp/duck3 --join :26257
 ```
 
-**Terminal 2 — join node**
+`--join` takes the address of any node, or several, and is only needed for the first start of a node. Later it knows who it is, and where the others are. On different machines, start each node with an `--addr` that the others can reach.
+
+Ask any node how the cluster is doing:
+
+```
+$ ./bin/ducklingdb status --addr :26258
+Cluster c5ec9329e075380beebe49f52b0dc7c1 as seen by node 2
+
+NODE  ADDRESS          STATE  REPLICAS  LEADS
+1     127.0.0.1:26257  live   1         1
+2     127.0.0.1:26258  live   1         0
+3     127.0.0.1:26259  live   1         0
+
+RANGE  REPLICAS ON NODES  FROM       TO
+1      1, 2, 3            the start  the end
+```
+
+SQL clients can connect to any node, too. It coordinates their transactions, wherever the data is. If it goes down, connect to another one, which `psql` does by itself when it is given several:
 
 ```bash
-./bin/ducklingdb start --addr :26258 --data /tmp/duck2 --join :26257 \
-  --peers :26257,:26258,:26259
+psql "host=localhost,localhost,localhost port=26357,26358,26359"
 ```
 
-**Terminal 3 — join node**
+The keyspace is divided into **ranges**, each of which is replicated on three nodes by a Raft group of its own. There is one range at first. One that grows beyond 64 MiB is split in two. Transactions span ranges without noticing.
 
-```bash
-./bin/ducklingdb start --addr :26259 --data /tmp/duck3 --join :26257 \
-  --peers :26257,:26258,:26259
-```
+### Things to try
 
-Start the bootstrap node first — a joining node exits if it can't reach a seed.
+- **Lose a node.** Kill any of the three with `kill -9`, and keep using the others. Two out of three replicas are enough. Start it again, without `--join`, and it catches up.
+- **Lose it for good.** Kill it, and start a new one instead: `./bin/ducklingdb start --addr :26260 --data /tmp/duck4 --join :26258`. The missing node is `silent` after 5 seconds and `dead` after another 30 (see `--dead-after`). Then the new one gets a replica of everything, as `status` shows. Now the cluster could lose yet another node.
+- **See ranges split and spread** without loading gigabytes: start all nodes with `--max-range-bytes 200000`, and insert a few thousand rows. With a fourth node, each has about three quarters of the ranges.
+- **Lose two of three.** Statements wait from then on, because nobody knows whether what is left is up to date. Start one of the two again, and everything goes on.
 
-Within a few seconds you'll see gossip log lines in each terminal as nodes exchange liveness and descriptor updates:
-
-```
-[gossip] liveness   key=node-liveness:2 bytes=81
-[gossip] node-desc  key=node-desc:3 bytes=120
-```
-
-**Check a node's status** (separate terminal):
-
-```bash
-./bin/ducklingdb status --addr :26257
-```
-
-**Run SQL against the cluster** (separate terminal), through any node:
-
-```bash
-psql "host=localhost port=26358"
-```
-
-Every node accepts SQL and coordinates the transactions of its clients; the data is
-replicated through Raft and served by the leader. If the node you are connected to
-goes down, connect to another one. `psql` does that by itself when it is given several:
-`host=localhost,localhost,localhost port=26357,26358,26359`.
-
-Any two of the three nodes are enough to keep serving, including after a full
-restart.
-
-The keyspace is divided into ranges, each of which is replicated by a Raft group of its
-own. There is one at first. A range that grows beyond 64 MiB is split in two, and different
-nodes can lead the two halves. Transactions span ranges without noticing. For how that
-works, see `docs/M5_M6_ROADMAP.md`.
+How all of that works is described in [docs/M5_M6_ROADMAP.md](docs/M5_M6_ROADMAP.md).
 
 ## Milestones
 
-| #   | Milestone                                    | Status  |
-| --- | -------------------------------------------- | ------- |
-| M1  | LSM Tree Storage Engine + MVCC + HLC         | Done    |
-| M2  | Single-Node ACID Transactions (SI/SSI)       | Done    |
-| M3  | gRPC Networking + Gossip Protocol + SQL REPL | Done    |
-| M4  | Raft Consensus + Snapshots                   | Done    |
-| M5  | Replicated Transactions + Ranges             | Done, except for membership changes and rebalancing |
-| M6  | SQL Layer + pgwire (psql compatibility)      | Done    |
+| #   | Milestone                                      | Status |
+| --- | ---------------------------------------------- | ------ |
+| M1  | LSM Tree Storage Engine + MVCC + HLC           | Done   |
+| M2  | Single-Node ACID Transactions (SI/SSI)         | Done   |
+| M3  | gRPC Networking + Gossip Protocol + SQL REPL   | Done   |
+| M4  | Raft Consensus + Snapshots                     | Done   |
+| M5  | Replicated Transactions + Ranges + Rebalancing | Done   |
+| M6  | SQL Layer + pgwire (psql compatibility)        | Done   |
 
 ## Acknowledgements
 
