@@ -1,12 +1,12 @@
 # M5 + M6 — What is left for a complete system
 
-Written 2026-12-29, after closing M4, by reading the code and probing a running cluster. Updated the same day when steps 1 to 3 were finished. Feature IDs refer to `SCOPE.md`.
+Written 2026-12-29, after closing M4, by reading the code and probing a running cluster. Updated when steps 1 to 4 were finished. Feature IDs refer to `SCOPE.md`.
 
 ## Where the code stands
 
 - **Transactions are replicated** (step 1). `Node.DB().Run` executes a function in a transaction, coordinated by that node. Everything goes through `kvserver.Replica.Send`, the only way to read or change replicated state.
 - **SQL runs on them** (steps 2 and 3). Every node serves PostgreSQL clients. A client's session holds its open transaction, if any, and each statement becomes a tree of plan nodes that read through that transaction.
-- **There is one range.** All data is in a single Raft group with a fixed list of members.
+- **Data is divided into ranges** (step 4). Each is a Raft group of its own. All of them have the same fixed list of members.
 
 ## Two gaps in SCOPE.md itself
 
@@ -24,7 +24,7 @@ Transactions and SQL come before ranges. After step 3 the system can be tried en
 | 1. Replicated transactions — **done** | Typed KV errors. Transaction record, push, heartbeat and intent resolution as Raft commands. Timestamp cache, latches and lock table on the leader. Coordinator on the gateway | M5.1–3, M5.5–9 | Concurrent transfers through different nodes keep their sum while leaders are killed |
 | 2. SQL on transactions — **done** | Statements run through the KV API in a transaction. Typed row and key encoding, constraint and type checks, sessions with `BEGIN/COMMIT/ROLLBACK`. Projection, filter, sort, limit, aggregates, joins, `DROP TABLE` | M6.4–9 | No statement returns a wrong answer or ignores a part of itself; the SCOPE M6 list passes |
 | 3. pgwire — **done** | Startup, simple query, error codes | M6.10 | `psql` connects and runs the M6 list |
-| 4. Ranges | Range descriptors and meta index, one Raft group per range (`range_id` is already in the message), per-range snapshots, splits, routing with a range cache | M5.4, gap 1 | Step 1's test with the accounts on different ranges, during splits |
+| 4. Ranges — **done** | Range descriptors and an index of them, one Raft group per range, per-range snapshots, splits, routing with a range cache | M5.4, gap 1 | Step 1's test with the accounts on different ranges, during splits |
 | 5. Elasticity | Membership changes, up-replication, rebalancer, NodeID allocation through Raft (today only node 1 can admit a node) | M5.10, gap 2 | Kill a node, add a fresh one, replica count recovers by itself |
 
 M6.1–3 (lexer, parser, AST) are covered by the `postgresql-parser` dependency already in use.
@@ -37,6 +37,16 @@ M6.1–3 (lexer, parser, AST) are covered by the `postgresql-parser` dependency 
 - **Every request can be repeated.** Writes carry sequence numbers, and a transaction's record outlives it if any answer was lost. So a straggler is recognised.
 - **A dead coordinator** holds up others for at most 5 s after its last heartbeat (`TxnExpiry`).
 
+## How ranges work
+
+- **A range is a span of keys with an ID**, described by a `RangeDescriptor`. Every change to the descriptor is a command in the range's own log and increments its generation. Whoever has several descriptors can tell which one is newer.
+- **A store holds the replicas of a node** in a single engine (`internal/keys` says where). Any request goes to one range (`Store.Send`). A store that cannot serve it answers with all it knows about who can.
+- **A split copies nothing.** Its command divides the descriptor. Since the engine already has the keys, each member has a replica of the new range as soon as it applies the command. The leader of the old range campaigns for the new one right away.
+- **A snapshot is generated when it is needed**, from an iterator, and streamed in pieces. A replica that does not exist yet answers like one with an empty log, so it gets one, too. The log is cut by size, so a member that was away for longer gets a snapshot, too.
+- **The index is ordinary data** in the first range, with an entry for each range under the key where it ends. The leaders write it in transactions (`internal/kv/placement`), only after the fact. So it may be out of date, but a range that is asked for keys it does not have says so. All nodes know the first range through gossip.
+- **The router** (`internal/kv/router`) divides batches by range, sends the parts at the same time, and keeps what it has learned. The part that ends a transaction goes last.
+- **A transaction's record is on the range of its first write.** The commit resolves the intents there in the same command, and the others afterwards. Only if an intent has to move to a later timestamp does the client wait for that.
+
 ## How SQL works
 
 - **A statement outside of `BEGIN` is a function passed to `DB.Run`.** After a conflict it is repeated without the client noticing, so its result is only sent once it has been committed. In a transaction the client has opened, a conflict is an error with SQLSTATE 40001. Such a transaction takes precedence over those that can be repeated.
@@ -47,13 +57,12 @@ M6.1–3 (lexer, parser, AST) are covered by the `postgresql-parser` dependency 
 
 - **All rows of a result are in memory**, on the gateway and in both sort and join. There is no spilling to disk.
 - **An `UPDATE` does not lock the row while reading it.** Under contention the losers start over. Eight clients on one row achieve what one client does.
-- **For step 4:** the commit resolves all intents in the same command, and a write checks the transaction's record in the same batch. Both assume a single range. A new leaseholder must not trust the observed timestamps recorded under an earlier one.
-- **MVCC garbage is never collected.** `MVCCGarbageCollect` has no caller, and as written it would drop the version that is visible at the threshold. The records of transactions that lost an answer stay, too.
+- **Ranges are never merged**, and the index has a single level. The first range cannot be split below the user's keys, so it holds the entire index.
+- **MVCC garbage is never collected.** `MVCCGarbageCollect` has no caller, and as written it would drop the version that is visible at the threshold.
+- **Some transaction records stay**, about 100 bytes each: those of transactions that lost an answer, and those that somebody else created anew by looking into a transaction that had just ended.
 - An SQL statement that writes costs two rounds of Raft, one for its writes and one for the commit: about 14 ms on a single node, most of it `fsync`. Sending the commit along with the last write would save one of them.
 
 ## Carried over from M4
 
-- **D14**: a snapshot is a stored copy of the whole state machine. Step 4 should generate it on demand per range.
-- Snapshots must fit in 64 MiB, the gRPC limit. Step 4's range size bounds this.
 - There is no CI.
 - `docs/blog/31-raft-m4-capstone.md` still says M4 has no snapshots.

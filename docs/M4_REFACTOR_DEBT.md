@@ -1,6 +1,6 @@
 # Refactor Debt — ranked (audited 2026-09-05 against `d268ed9`)
 
-> **Status 2026-12-29:** Tiers 0 and 1 are closed, as are D8b, D8c, D9, D9b, D13 and D15 (see "What S8 found" in `M4_CONSENSUS_ROADMAP.md`). Still open: D10, D11, D12 (used once M5 adds ranges), D14, D16, and both Tier 3 items.
+> **Status 2026-12-30:** Tiers 0 and 1 are closed, as are D8b, D8c, D9, D9b, D13 and D15 (see "What S8 found" in `M4_CONSENSUS_ROADMAP.md`), and with M5 also D11, D12, D14 and both Tier 3 items. D10 is deliberate: Raft repeats what matters. Still open: D16.
 
 Companion to `M4_CONSENSUS_ROADMAP.md`. Every item was found by reading code and running the suite, and cites `file:line`.
 
@@ -76,6 +76,8 @@ These are places where DucklingDB knowingly does something different from the sy
 **When to revisit.** If DucklingDB ever grows a real availability story (S8's failover suite, or up-replication), the right move is probably not "crash like CockroachDB" but "stop serving reads from a replica whose `ApplyErrorCount()` is non-zero, and let Raft re-replicate". That preserves the debuggability this project wants while closing the correctness hole. Until then this stays as-is, on purpose.
 
 ### D14 — Snapshot-to-send and log-truncation-floor are one concept; the "hold truncation until delivered" guarantee is not implemented
+
+> **Closed 2026-12-30** by removing the stored snapshot. The leader generates one from its engine whenever a follower needs it, and keeps the entries that follow it until it has arrived. Otherwise the log is cut by size. `Term` at the cut is kept with it. The rest of this section describes what was there before.
 
 DucklingDB uses a single persisted snapshot both as the payload it ships a lagging follower (MsgSnap) and as the floor of its own log: `LSMLogStorage.FirstIndex()` is defined as `snapshotIndex + 1` (`storage.go:76-88`), and `memStorage` assumes the same (its compaction sentinel carries `snap.Metadata.Term`, `log_test.go:85`). So creating a snapshot at index N **is** truncating the log to N — the two cannot move independently.
 

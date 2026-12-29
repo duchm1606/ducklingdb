@@ -136,7 +136,10 @@ goes down, connect to another one. `psql` does that by itself when it is given s
 Any two of the three nodes are enough to keep serving, including after a full
 restart.
 
-> Note: the cluster runs a single Raft group over the whole keyspace — range splits are M5 work. See `docs/M5_M6_ROADMAP.md`.
+The keyspace is divided into ranges, each of which is replicated by a Raft group of its
+own. There is one at first. A range that grows beyond 64 MiB is split in two, and different
+nodes can lead the two halves. Transactions span ranges without noticing. For how that
+works, see `docs/M5_M6_ROADMAP.md`.
 
 ## Milestones
 
@@ -145,8 +148,8 @@ restart.
 | M1  | LSM Tree Storage Engine + MVCC + HLC         | Done    |
 | M2  | Single-Node ACID Transactions (SI/SSI)       | Done    |
 | M3  | gRPC Networking + Gossip Protocol + SQL REPL | Done    |
-| M4  | Raft Consensus (single group) + Snapshots    | Done    |
-| M5  | Replicated Transactions + Ranges             | Transactions done, ranges planned |
+| M4  | Raft Consensus + Snapshots                   | Done    |
+| M5  | Replicated Transactions + Ranges             | Done, except for membership changes and rebalancing |
 | M6  | SQL Layer + pgwire (psql compatibility)      | Done    |
 
 ## Acknowledgements
