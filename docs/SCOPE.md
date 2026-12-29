@@ -213,31 +213,37 @@ These apply to all DucklingDB code. See the full standards in `.opencode/context
 
 | ID | Feature | Description | Package |
 |----|---------|-------------|---------|
-| M2.1 | **Transaction record** | Data structure with: `txnID` (UUID), candidate timestamp, commit timestamp, priority (random int), status (`PENDING` / `COMMITTED` / `ABORTED`), list of intent keys. Stored as an inline MVCC value. | `internal/kv/txn` |
-| M2.2 | **Transaction lifecycle** | `Begin()` → assigns txnID + timestamp + priority. `Get(key)` / `Put(key, value)` → reads/writes within the transaction. `Commit()` → update record to COMMITTED, resolve intents. `Abort()` → update record to ABORTED, clean up intents. | `internal/kv/txn` |
-| M2.3 | **Write intent protocol** | On `Put`: write an MVCC entry with `intent=true` + `txnID`. On `Commit`: resolve all intents by removing the intent flag (async). On `Abort`: delete all intent entries. | `internal/kv/txn` |
+| M2.1 | **Transaction record** | Data structure with: `txnID` (UUID), candidate timestamp, commit timestamp, priority (random int), status (`PENDING` / `COMMITTED` / `ABORTED`), list of intent keys. Stored as an inline MVCC value. | `internal/kv/kvserver` |
+| M2.2 | **Transaction lifecycle** | `Begin()` → assigns txnID + timestamp + priority. `Get(key)` / `Put(key, value)` → reads/writes within the transaction. `Commit()` → update record to COMMITTED, resolve intents. `Abort()` → update record to ABORTED, clean up intents. | `internal/kv/txncoord` |
+| M2.3 | **Write intent protocol** | On `Put`: write an MVCC entry with `intent=true` + `txnID`. On `Commit`: resolve all intents by removing the intent flag (async). On `Abort`: delete all intent entries. | `internal/storage/mvcc` |
 | M2.4 | **Timestamp cache** | Bounded in-memory cache mapping `[startKey, endKey)` → latest read timestamp. On every read, update the cache. On every write, check if the write timestamp is older than a cached read — if so, push the write timestamp forward. | `internal/kv/tscache` |
-| M2.5 | **Conflict: reader vs. older intent (SI)** | Reader encounters a write intent with an older timestamp from an uncommitted SI transaction → push the writer's commit timestamp into the future so the reader doesn't have to wait. | `internal/kv/txn` |
-| M2.6 | **Conflict: reader vs. older intent (SSI)** | Reader encounters an older intent from an SSI transaction → compare priorities. Higher-priority reader pushes the writer; lower-priority reader retries with `priority = max(random, writer.priority - 1)`. | `internal/kv/txn` |
-| M2.7 | **Conflict: writer vs. uncommitted intent** | Writer encounters another transaction's intent → lower-priority conflicting txn is aborted. Equal or higher priority → current txn retries after randomized backoff. | `internal/kv/txn` |
-| M2.8 | **Conflict: writer vs. newer committed value** | Writer encounters a committed value at a newer timestamp → transaction restarts with timestamp moved forward to the committed value's timestamp. | `internal/kv/txn` |
-| M2.9 | **Conflict: writer vs. timestamp cache** | Write's candidate timestamp is older than a cached read timestamp for the same key → push write timestamp forward. For SSI, this forces a transaction restart. For SI, the pushed timestamp is acceptable. | `internal/kv/txn` |
-| M2.10 | **Conflict: reader vs. near-future intent** | Reader encounters an intent with a timestamp within the uncertainty window `[t, t+maxOffset]` → transaction restarts with a future timestamp and the conflicting node is marked "certain" (no more uncertainty restarts for that node). | `internal/kv/txn` |
-| M2.11 | **SI isolation level** | Snapshot Isolation: the transaction's commit timestamp may be pushed forward during execution. Commits succeed as long as intents are resolved. Write skew anomalies are possible. | `internal/kv/txn` |
-| M2.12 | **SSI isolation level** | Serializable Snapshot Isolation (default): if the commit timestamp is pushed beyond the candidate timestamp, the transaction must restart. No anomalies. | `internal/kv/txn` |
-| M2.13 | **Transaction restart** | On restart: reuse the same `txnID`, update priority and/or timestamp based on conflict data, re-execute all operations. Stale intents from the prior run are cleaned up during re-execution. | `internal/kv/txn` |
-| M2.14 | **Transaction abort** | On abort (by another transaction): the aborted transaction cannot reuse its intents. The next attempt runs as a new transaction with a new `txnID`. | `internal/kv/txn` |
+| M2.5 | **Conflict: reader vs. older intent (SI)** | Reader encounters a write intent with an older timestamp from an uncommitted SI transaction → push the writer's commit timestamp into the future so the reader doesn't have to wait. | `internal/kv/kvserver` |
+| M2.6 | **Conflict: reader vs. older intent (SSI)** | Reader encounters an older intent from an SSI transaction → compare priorities. Higher-priority reader pushes the writer; lower-priority reader retries with `priority = max(random, writer.priority - 1)`. | `internal/kv/kvserver` |
+| M2.7 | **Conflict: writer vs. uncommitted intent** | Writer encounters another transaction's intent → lower-priority conflicting txn is aborted. Equal or higher priority → current txn retries after randomized backoff. | `internal/kv/kvserver` |
+| M2.8 | **Conflict: writer vs. newer committed value** | Writer encounters a committed value at a newer timestamp → transaction restarts with timestamp moved forward to the committed value's timestamp. | `internal/kv/kvserver` |
+| M2.9 | **Conflict: writer vs. timestamp cache** | Write's candidate timestamp is older than a cached read timestamp for the same key → push write timestamp forward. For SSI, this forces a transaction restart. For SI, the pushed timestamp is acceptable. | `internal/kv/kvserver` |
+| M2.10 | **Conflict: reader vs. near-future intent** | Reader encounters an intent with a timestamp within the uncertainty window `[t, t+maxOffset]` → transaction restarts with a future timestamp and the conflicting node is marked "certain" (no more uncertainty restarts for that node). | `internal/kv/txncoord` |
+| M2.11 | **SI isolation level** | Snapshot Isolation: the transaction's commit timestamp may be pushed forward during execution. Commits succeed as long as intents are resolved. Write skew anomalies are possible. | `internal/kv/txncoord` |
+| M2.12 | **SSI isolation level** | Serializable Snapshot Isolation (default): if the commit timestamp is pushed beyond the candidate timestamp, the transaction must restart. No anomalies. | `internal/kv/txncoord` |
+| M2.13 | **Transaction restart** | On restart: reuse the same `txnID`, update priority and/or timestamp based on conflict data, re-execute all operations. Stale intents from the prior run are cleaned up during re-execution. | `internal/kv/txncoord` |
+| M2.14 | **Transaction abort** | On abort (by another transaction): the aborted transaction cannot reuse its intents. The next attempt runs as a new transaction with a new `txnID`. | `internal/kv/txncoord` |
+
+> **As built (2026-12-29).** The first version ran on one node's engine, in `internal/kv/txn`. It was replaced when transactions became replicated (M5), and differs from the table in these ways:
+>
+> - **M2.6**: a reader pushes the writer's timestamp whatever their priorities and isolation levels. It first waits up to 100 ms for the writer to finish. Making a reader restart gains nothing, since the push costs the writer only a refresh.
+> - **M2.8, M2.9, M2.12**: a transaction whose timestamp has to move first checks whether anything it read has changed in between ("refresh"), and restarts only if so. Restarting unconditionally livelocked: a transaction's own read pushed its own write, and in the old test 0 or 1 of 30 transactions ever committed.
+> - **M2.13**: every attempt is a new transaction with a new ID. It keeps its priority, raised.
 
 #### Dependencies
 - **M1** — all of it. Transactions operate on top of MVCC + HLC.
 
 #### Verification
-- [ ] Two concurrent transactions write to the same key — one commits, the other correctly restarts or aborts
-- [ ] SSI transaction whose commit timestamp was pushed → correctly restarts (does not commit with wrong timestamp)
-- [ ] SI transaction whose commit timestamp was pushed → correctly commits (write skew is allowed)
-- [ ] Reader pushing a writer's timestamp → writer sees the push at commit time
-- [ ] 100 concurrent random transactions on a shared key set → no serializability violations (verify with a history checker)
-- [ ] `go test ./internal/kv/...` — all pass
+- [x] Two concurrent transactions write to the same key — one commits, the other correctly restarts or aborts (`TestConcurrentIncrementsAreAllCounted`, `TestWriterWaitsForLockAndIsWokenByCommit`)
+- [x] SSI transaction whose commit timestamp was pushed → restarts if a read is no longer valid (`TestPhantomPreventsCommit`, `TestWriteSkew`)
+- [x] SI transaction whose commit timestamp was pushed → correctly commits (write skew is allowed) (`TestWriteSkew`)
+- [x] Reader pushing a writer's timestamp → writer sees the push at commit time (`TestReaderIsNotHeldUpByRunningWriter`)
+- [x] 100 random transactions, 50 at a time, on a shared key set → no serializability violations (`TestHistoryIsSerializable`)
+- [x] `go test ./internal/kv/...` — all pass
 
 ---
 
@@ -351,10 +357,12 @@ These apply to all DucklingDB code. See the full standards in `.opencode/context
 #### Verification
 - [ ] Bank transfer test: debit account A (range 1, node 1), credit account B (range 2, node 2) — atomic. Crash mid-transfer → either both succeed or neither does.
 - [ ] 50 concurrent cross-range transactions on overlapping keys → no serializability violations
-- [ ] Transaction coordinator crashes after commit but before intent resolution → intents are resolved lazily by subsequent readers
-- [ ] Two transactions with overlapping key spans are correctly serialized by the latch manager (no data races)
-- [ ] Lock table correctly queues a waiting transaction and wakes it when the blocking transaction commits
-- [ ] `go test ./internal/kv/txncoord/... ./internal/kv/kvserver/concurrency/...` — all pass
+- [x] Transaction coordinator crashes after commit but before intent resolution → intents are resolved lazily by subsequent readers (`TestIntentsOfCommittedTransactionAreResolvedByReaders`)
+- [x] Two transactions with overlapping key spans are correctly serialized by the latch manager (no data races)
+- [x] Lock table correctly queues a waiting transaction and wakes it when the blocking transaction commits
+- [x] `go test ./internal/kv/txncoord/... ./internal/kv/kvserver/concurrency/...` — all pass
+
+The first two need ranges. Until then `TestTransfersKeepTheirSumWhileLeadersGoDown` does the same on a single range: clients of all three nodes, one leader after another stopped.
 
 ---
 
@@ -415,7 +423,7 @@ A snapshot of what stands between the current code and a "complete cluster" per 
 | G1 | **Leader-only reads + request routing** (M4.9) | M4 | **Still open, and the 2026-08-04 description understated it.** Reads: `internal/sql/executor/executor.go:44` states outright "Reads (SELECT) always use the local engine"; `executor.go:220,229` call `MVCCGet`/`MVCCScan` on the local engine with no leader check. Writes: the `Batch` gRPC endpoint at `internal/server/node.go:341` calls `s.batch.Batch(...)` directly, **bypassing Raft entirely** — so this is not only a stale-read gap, it is an unreplicated-write gap. The only leader checks are `node.go:360` (SQL path) and `replica.go:94`, and **neither returns a routable address**, so no caller can actually redirect |
 | G2 | **Dynamic membership (ConfChange)** | beyond M4 per this scope; required for a survivable cluster | Still open. Zero matches for `ConfChange`/`AddNode`/`RemoveNode` in the tree. **Correction to the 2026-08-04 entry**, which said "the catch-up mechanism for a joining node is ready, only the join path is missing": (a) snapshot delivery is the flaky path above, so it is not "ready"; (b) `raft.Entry` (`internal/raft/message.go:51`) carries only `Term, Index, Data` — there is **no entry type field**, and neither does the `RaftEntry` proto (`internal/proto/raft.proto`). A ConfChange is not representable today. `applyEntry` (`replica.go:291`) assumes every non-empty entry is a `BatchRequest` |
 | G3 | **Ranges: descriptors, meta1/meta2, splits/merges, leases** | M5+ per Scope Boundaries; see scope note below | Still open and accurately described. Zero `RangeDescriptor`/`RangeID` code; the keyspace is one Raft group. One forward-looking hook exists: `RaftMessage.range_id` is defined in `internal/proto/raft.proto` but **is never read or written by any Go code**. (The `meta1`/`meta2` grep hits in `internal/storage/lsm/metadata.go:14` are LSM manifest slots — unrelated to range metadata) |
-| G4 | **Distributed transactions: TxnCoordSender, heartbeating, latch manager, lock table** | M5 | Still open, accurate. `internal/kv/txncoord` and `internal/kv/kvserver/concurrency` do not exist |
+| G4 | **Distributed transactions: TxnCoordSender, heartbeating, latch manager, lock table** | M5 | **Closed 2026-12-29** for a single range. What spans ranges (M5.3 anchor range, M5.4) waits for G3 |
 | G5 | **Up-replication + rebalancer** (M5.10) | M5 | Still open, accurate. Liveness detects a dead node (`internal/kv/kvserver/liveness/`), nothing re-replicates |
 | G6 | **SQL completeness + pgwire** (M6) | M6 | Still open, accurate as written |
 

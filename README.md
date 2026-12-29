@@ -116,7 +116,7 @@ it started from.
 Any two of the three nodes are enough to keep serving, including after a full
 restart.
 
-> Note: the cluster runs a single Raft group over the whole keyspace — range splits and a separate leaseholder role are M5 work.
+> Note: the cluster runs a single Raft group over the whole keyspace — range splits are M5 work. Replicated transactions exist in the KV layer (`internal/kv/txncoord`), but SQL statements do not use them yet: two concurrent `UPDATE`s of a row can lose one of them. See `docs/M5_M6_ROADMAP.md`.
 
 ## Milestones
 
@@ -126,7 +126,7 @@ restart.
 | M2  | Single-Node ACID Transactions (SI/SSI)       | Done    |
 | M3  | gRPC Networking + Gossip Protocol + SQL REPL | Done    |
 | M4  | Raft Consensus (single group) + Snapshots    | Done    |
-| M5  | Ranges + Leases + Distributed Transactions   | Planned |
+| M5  | Replicated Transactions + Ranges             | Transactions done, ranges planned |
 | M6  | pgwire (psql compatibility)                  | Planned |
 
 ## Acknowledgements
