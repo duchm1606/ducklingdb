@@ -359,3 +359,30 @@ func TestLSMEngine_MetadataReopen_LoadsCorrectSSTables(t *testing.T) {
 		}
 	}
 }
+
+// Two processes with the same directory would delete each other's WAL.
+func TestDirectoryIsForOneEngineOnly(t *testing.T) {
+	dir := t.TempDir()
+	first, err := OpenLSM(LSMOptions{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second, err := OpenLSM(LSMOptions{Dir: dir}); err == nil {
+		second.Close()
+		t.Error("the directory could be opened twice")
+	}
+	if err := first.Put([]byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := OpenLSM(LSMOptions{Dir: dir})
+	if err != nil {
+		t.Fatalf("the directory is not free after Close: %v", err)
+	}
+	defer again.Close()
+	if v, err := again.Get([]byte("k")); err != nil || string(v) != "v" {
+		t.Errorf("read %q, %v after the other attempt, want v", v, err)
+	}
+}

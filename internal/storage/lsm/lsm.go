@@ -46,6 +46,7 @@ type LSMEngine struct {
 	syncMu            sync.Mutex
 	synced            uint64 // so many of them are on disk; guarded by syncMu
 	dir               string
+	lock              *os.File // keeps others out of dir
 	wal               *WAL
 	mem               *MemTable
 	levels            [][]*SSTableReader // levels[i][j] = j-th SSTable at level i; L0[0] is newest
@@ -54,7 +55,8 @@ type LSMEngine struct {
 	compactor         *Compactor
 }
 
-func OpenLSM(opts LSMOptions) (*LSMEngine, error) {
+// OpenLSM opens the engine in a directory, which must not be in use.
+func OpenLSM(opts LSMOptions) (_ *LSMEngine, err error) {
 	if opts.Dir == "" {
 		return nil, fmt.Errorf("lsm: empty directory")
 	}
@@ -65,6 +67,15 @@ func OpenLSM(opts LSMOptions) (*LSMEngine, error) {
 	if err := os.MkdirAll(opts.Dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create dir: %w", err)
 	}
+	lock, err := lockDir(opts.Dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			lock.Close()
+		}
+	}()
 
 	meta := NewMetaStore(opts.Dir)
 
@@ -83,6 +94,7 @@ func OpenLSM(opts LSMOptions) (*LSMEngine, error) {
 
 	engine := &LSMEngine{
 		dir:               opts.Dir,
+		lock:              lock,
 		memTableThreshold: opts.MemTableThreshold,
 		meta:              meta,
 		compactor:         compactor,
@@ -234,6 +246,7 @@ func (e *LSMEngine) NewBatch() storage.Batch {
 func (e *LSMEngine) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	defer e.lock.Close()
 
 	if err := e.flushActiveMemTableLocked(); err != nil {
 		return err
