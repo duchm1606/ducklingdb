@@ -51,6 +51,7 @@ type Txn struct {
 	// writes are the keys on which it may have intents.
 	writes map[string]struct{}
 
+	hasRecord     atomic.Bool // the heartbeat may have created a record
 	aborted       atomic.Bool // the heartbeat found out that someone aborted it
 	lostMessages  atomic.Bool // a request without an answer may still arrive somewhere
 	stopHeartbeat func()      // nil until the first attempt to write
@@ -218,9 +219,7 @@ func (t *Txn) Commit(ctx context.Context) error {
 		return fmt.Errorf("%w: %w", ErrAmbiguousCommit, err)
 	}
 	if t.recordIsObsolete() {
-		t.db.inBackground(func(ctx context.Context) {
-			t.db.send(ctx, &pb.BatchRequest{Header: &pb.Header{Txn: t.meta}, Requests: []*pb.RequestUnion{removeRecord}})
-		})
+		t.removeRecord()
 	}
 	return nil
 }
@@ -236,6 +235,14 @@ func (t *Txn) Rollback() {
 		return // it has never tried to write
 	}
 	t.stopHeartbeat()
+	if len(t.writes) == 0 && !t.lostMessages.Load() {
+		// Nobody has seen it, which is common for the loser of a conflict. The next
+		// attempt need not wait for anything.
+		if t.hasRecord.Load() {
+			t.removeRecord()
+		}
+		return
+	}
 	// The caller's context may be the reason for the rollback, so use another. If this
 	// fails, the transaction expires and others remove its intents.
 	ctx, cancel := context.WithTimeout(t.db.ctx, cleanupTimeout)
@@ -257,6 +264,12 @@ func (t *Txn) end(commit bool) *pb.RequestUnion {
 }
 
 var removeRecord = &pb.RequestUnion{Value: &pb.RequestUnion_RemoveTxn{RemoveTxn: &pb.RemoveTxnRequest{}}}
+
+func (t *Txn) removeRecord() {
+	t.db.inBackground(func(ctx context.Context) {
+		t.db.send(ctx, &pb.BatchRequest{Header: &pb.Header{Txn: t.meta}, Requests: []*pb.RequestUnion{removeRecord}})
+	})
+}
 
 // recordIsObsolete reports whether the record of the finished transaction can go. It
 // is what keeps a straggling write or commit from having an effect, so it has to
@@ -282,6 +295,7 @@ func (t *Txn) startHeartbeat() {
 				return
 			case <-ticker.C:
 			}
+			t.hasRecord.Store(true)
 			resp, lost, err := t.db.send(ctx, &pb.BatchRequest{Header: header, Requests: []*pb.RequestUnion{
 				{Value: &pb.RequestUnion_HeartbeatTxn{HeartbeatTxn: &pb.HeartbeatTxnRequest{}}}}})
 			if lost {

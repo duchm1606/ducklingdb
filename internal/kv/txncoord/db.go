@@ -10,9 +10,8 @@ package txncoord
 import (
 	"context"
 	"crypto/rand"
-	"encoding/binary"
 	"errors"
-	"math"
+	mathrand "math/rand/v2"
 	"sync"
 	"time"
 
@@ -72,7 +71,7 @@ func (db *DB) Close() {
 // If the error is ErrAmbiguousCommit, the transaction may have been committed. After
 // any other error it has not been.
 func (db *DB) Run(ctx context.Context, isolation pb.Isolation, fn func(context.Context, *Txn) error) error {
-	priority := int32(0)
+	priority := randomPriority()
 	for {
 		t := db.begin(isolation, priority)
 		err := fn(ctx, t)
@@ -89,19 +88,26 @@ func (db *DB) Run(ctx context.Context, isolation pb.Isolation, fn func(context.C
 			return err
 		}
 		// Grow more important with every defeat, to not lose forever.
-		priority = t.meta.Priority
-		if priority < math.MaxInt32 {
-			priority++
-		}
+		priority = min(max(priority+1, randomPriority()), maxPriority)
 	}
 }
 
-// Begin starts a transaction that the caller has to commit or roll back.
-func (db *DB) Begin(isolation pb.Isolation) *Txn { return db.begin(isolation, 0) }
+// Begin starts a transaction that the caller has to commit or roll back. It takes
+// precedence over all transactions of Run, because these can be repeated without
+// bothering anyone. Between two of its own kind, chance decides which one gives way
+// if both cannot go on.
+func (db *DB) Begin(isolation pb.Isolation) *Txn {
+	return db.begin(isolation, maxPriority+1+randomPriority())
+}
 
-func (db *DB) begin(isolation pb.Isolation, minPriority int32) *Txn {
-	var random [20]byte
-	rand.Read(random[:]) // never fails
+// maxPriority is the highest priority of a transaction of Run.
+const maxPriority = 1<<30 - 1
+
+func randomPriority() int32 { return mathrand.Int32N(maxPriority + 1) }
+
+func (db *DB) begin(isolation pb.Isolation, priority int32) *Txn {
+	id := make([]byte, 16)
+	rand.Read(id) // never fails
 	now := db.clock.Now()
 	limit := now
 	limit.WallTime += int64(db.clock.MaxOffset())
@@ -110,9 +116,9 @@ func (db *DB) begin(isolation pb.Isolation, minPriority int32) *Txn {
 		validAt: now,
 		writes:  make(map[string]struct{}),
 		meta: &pb.TxnMeta{
-			Id:             random[:16],
+			Id:             id,
 			Isolation:      isolation,
-			Priority:       max(minPriority, int32(binary.BigEndian.Uint32(random[16:])>>1)),
+			Priority:       priority,
 			ReadTimestamp:  pb.FromHLC(now),
 			WriteTimestamp: pb.FromHLC(now),
 			MaxTimestamp:   pb.FromHLC(limit),
