@@ -10,6 +10,8 @@ package keys
 
 import "bytes"
 
+// Replicated state is stored under MVCC encodings of non-empty keys. Those that begin
+// with 0x00 are encoded as 0x00 0xff…, so none can be taken for a local key.
 var localPrefix = []byte("\x00local/")
 
 // Local returns the engine key for a piece of node-local, unreplicated state.

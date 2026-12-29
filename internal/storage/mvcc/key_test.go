@@ -2,6 +2,7 @@ package mvcc
 
 import (
 	"bytes"
+	"slices"
 	"sort"
 	"testing"
 
@@ -190,5 +191,39 @@ func TestOrdering_LargeKeyspace(t *testing.T) {
 			t.Fatalf("timestamps not descending: %d >= %d for key %q", k.Timestamp.WallTime, lastWall, k.Key)
 		}
 		lastWall = k.Timestamp.WallTime
+	}
+}
+
+// Keys are arbitrary bytes. The engine has to keep them in the same order as they
+// are in by themselves, with all entries of one key together.
+func TestEncodedKeysSortLikeRawKeys(t *testing.T) {
+	alphabet := []byte{0x00, 0x01, 0xfe, 0xff, 'a'}
+	raw := [][]byte{{}}
+	for start, length := 0, 1; length <= 4; length++ {
+		end := len(raw)
+		for _, prefix := range raw[start:end] {
+			for _, b := range alphabet {
+				raw = append(raw, append(bytes.Clone(prefix), b))
+			}
+		}
+		start = end
+	}
+	slices.SortFunc(raw, bytes.Compare)
+
+	var previous []byte
+	for _, key := range raw {
+		for _, encoded := range [][]byte{
+			EncodeMeta(key),
+			Encode(MVCCKey{Key: key, Timestamp: ts(1<<62, 1<<30)}),
+			Encode(MVCCKey{Key: key, Timestamp: ts(1, 0)}),
+		} {
+			if bytes.Compare(previous, encoded) >= 0 {
+				t.Fatalf("%x sorts after %x, an entry of %x", previous, encoded, key)
+			}
+			previous = encoded
+			if got, _, err := Decode(encoded); err != nil || !bytes.Equal(got.Key, key) {
+				t.Fatalf("%x was decoded as %x, %v", key, got.Key, err)
+			}
+		}
 	}
 }

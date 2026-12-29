@@ -419,6 +419,9 @@ func forEachKey(engine storage.Engine, start, end []byte,
 	}
 	defer iter.Close()
 
+	if len(start) == 0 {
+		start = []byte{0} // node-local keys sort before this; see package keys
+	}
 	for ok := iter.Seek(EncodeMeta(start)); ok; {
 		at, versioned, err := Decode(iter.Key())
 		if err != nil {

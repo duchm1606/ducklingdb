@@ -295,6 +295,9 @@ func (e *evaluation) value(raw []byte) *pb.Value {
 // was changed. A SERIALIZABLE transaction would find that out when it commits, too,
 // but until then its intent would hold up others that can still succeed.
 func (e *evaluation) checkSnapshot(key []byte) error {
+	if len(key) == 0 {
+		return reject("a key cannot be empty")
+	}
 	if e.txn == nil {
 		return nil
 	}

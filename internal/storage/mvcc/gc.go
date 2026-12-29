@@ -111,7 +111,6 @@ func collectVersions(engine storage.Engine, key []byte) ([]versionInfo, error) {
 	defer iter.Close()
 
 	// Seek past the metadata entry to the first version.
-	// EncodeMeta(key) is <key>0x00. The first versioned entry is <key>0x00<12 bytes>.
 	metaKey := EncodeMeta(key)
 	if !iter.Seek(metaKey) {
 		return nil, nil

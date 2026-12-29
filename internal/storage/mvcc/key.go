@@ -1,34 +1,32 @@
 package mvcc
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 
 	"github.com/duchm1606/ducklingdb/internal/util/hlc"
 )
 
-// MVCC key layout (CockroachDB-inspired):
+// MVCC key layout:
 //
-//   <raw_key> 0x00 <wall_time_desc:8> <logical_desc:4>
-//                 └─ metadata sentinel (a key with ONLY this suffix is metadata)
+//	<escaped raw key> 0x00 0x01                                  — metadata
+//	<escaped raw key> 0x00 0x01 <wall_time_desc:8> <logical_desc:4> — one version
 //
-// The timestamp bytes are stored in DESCENDING order so that for the same raw
-// key, newer versions sort BEFORE older versions in the LSM engine. This
-// matters because a point read at timestamp T does:
-//   Seek(Encode(key, T))
-// and wants the first hit to be the newest version with timestamp <= T.
-// Descending encoding makes that naturally fall out of a forward scan.
+// Every 0x00 in the raw key is escaped as 0x00 0xff. So the terminator cannot occur
+// inside the key, and encoded keys sort exactly like raw ones: where one key ends and
+// another goes on, 0x00 0x01 sorts before both 0x00 0xff and any other byte. No key,
+// whatever it contains, can end up among the versions of another.
 //
-// Descending is implemented by bit-complementing each byte (XOR with 0xff).
-// The 0x00 separator between the raw key and the timestamp is what lets us
-// distinguish a metadata entry (no timestamp suffix) from versioned entries.
+// Timestamps are bit-complemented, so that newer versions of a key come before older
+// ones, and Seek(Encode(key, T)) finds the newest version not above T.
 
 const (
-	// keySeparator is the single byte between the raw key and the timestamp.
-	keySeparator = 0x00
+	escapeByte     = 0x00
+	escapedZero    = 0xff
+	terminatorByte = 0x01
 
-	// tsSize is the number of bytes used to encode a timestamp: 8 for WallTime,
-	// 4 for Logical.
+	// tsSize is the size of an encoded timestamp: 8 for WallTime, 4 for Logical.
 	tsSize = 12
 )
 
@@ -39,61 +37,64 @@ type MVCCKey struct {
 	Timestamp hlc.Timestamp
 }
 
-// Encode serializes k. Inline keys (zero timestamp) are encoded as metadata
-// keys: <raw_key> 0x00. Versioned keys get the full 12-byte timestamp suffix.
+// Encode serializes k. An inline key (zero timestamp) is encoded as metadata.
 func Encode(k MVCCKey) []byte {
+	out := encodeKey(k.Key, tsSize)
 	if k.Timestamp.IsEmpty() {
-		return EncodeMeta(k.Key)
+		return out
 	}
-
-	out := make([]byte, len(k.Key)+1+tsSize)
-	copy(out, k.Key)
-	out[len(k.Key)] = keySeparator
-	encodeTimestampDesc(out[len(k.Key)+1:], k.Timestamp)
+	n := len(out)
+	out = out[:n+tsSize]
+	encodeTimestampDesc(out[n:], k.Timestamp)
 	return out
 }
 
-// EncodeMeta returns the metadata sentinel for a raw key: <raw_key> 0x00.
-// Metadata sorts before every versioned entry for the same raw key because
-// the 12 timestamp bytes are strictly greater than nothing.
-func EncodeMeta(key []byte) []byte {
-	out := make([]byte, len(key)+1)
-	copy(out, key)
-	out[len(key)] = keySeparator
-	return out
+// EncodeMeta returns the engine key of the metadata for a raw key. It sorts before
+// all versions of the key.
+func EncodeMeta(key []byte) []byte { return encodeKey(key, 0) }
+
+// encodeKey escapes and terminates key, leaving room for extra more bytes.
+func encodeKey(key []byte, extra int) []byte {
+	out := make([]byte, 0, len(key)+bytes.Count(key, []byte{escapeByte})+2+extra)
+	for _, b := range key {
+		out = append(out, b)
+		if b == escapeByte {
+			out = append(out, escapedZero)
+		}
+	}
+	return append(out, escapeByte, terminatorByte)
 }
 
 // Decode parses an encoded MVCC key. Returns the raw key, timestamp, and
 // whether the key was a versioned entry (true) or metadata (false).
 func Decode(encoded []byte) (MVCCKey, bool, error) {
-	if len(encoded) == 0 {
-		return MVCCKey{}, false, fmt.Errorf("mvcc: decode empty key")
-	}
-
-	// A well-formed encoded key ends with either:
-	//   <raw_key> 0x00                    — metadata (len = len(raw_key) + 1)
-	//   <raw_key> 0x00 <12 bytes>         — versioned
-	//
-	// The separator 0x00 can also appear inside raw_key, so we must locate it
-	// by length: the timestamp suffix is exactly 12 bytes when present.
-
-	// Case 1: versioned. The 13th-to-last byte (index len-1-tsSize) must be 0x00.
-	if len(encoded) > tsSize {
-		sepIdx := len(encoded) - tsSize - 1
-		if encoded[sepIdx] == keySeparator {
-			ts := decodeTimestampDesc(encoded[sepIdx+1:])
-			rawKey := append([]byte{}, encoded[:sepIdx]...)
-			return MVCCKey{Key: rawKey, Timestamp: ts}, true, nil
+	key := make([]byte, 0, len(encoded))
+	for i := 0; i < len(encoded); i++ {
+		if encoded[i] != escapeByte {
+			key = append(key, encoded[i])
+			continue
+		}
+		i++
+		if i == len(encoded) {
+			break
+		}
+		switch encoded[i] {
+		case escapedZero:
+			key = append(key, 0)
+		case terminatorByte:
+			switch suffix := encoded[i+1:]; len(suffix) {
+			case 0:
+				return MVCCKey{Key: key}, false, nil
+			case tsSize:
+				return MVCCKey{Key: key, Timestamp: decodeTimestampDesc(suffix)}, true, nil
+			default:
+				return MVCCKey{}, false, fmt.Errorf("mvcc: key %q has a suffix of %d bytes", encoded, len(suffix))
+			}
+		default:
+			return MVCCKey{}, false, fmt.Errorf("mvcc: key %q has an invalid escape at %d", encoded, i)
 		}
 	}
-
-	// Case 2: metadata. Last byte must be 0x00.
-	if encoded[len(encoded)-1] == keySeparator {
-		rawKey := append([]byte{}, encoded[:len(encoded)-1]...)
-		return MVCCKey{Key: rawKey}, false, nil
-	}
-
-	return MVCCKey{}, false, fmt.Errorf("mvcc: malformed key (no separator)")
+	return MVCCKey{}, false, fmt.Errorf("mvcc: key %q has no terminator", encoded)
 }
 
 // encodeTimestampDesc writes ts into dst (length must be 12) with each byte
