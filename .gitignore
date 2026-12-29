@@ -1,6 +1,10 @@
-docs
+.DS_Store
+.tmp/
 
-.tmp
-bin/
-ducklingdb
+# Third-party course material kept locally for reference; not ours to publish.
+docs/db_project+solution/
+
+# Build artifacts. Anchored so cmd/ducklingdb/ is not ignored.
+/bin/
+/ducklingdb
 *.test

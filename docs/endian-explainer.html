@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Big-Endian vs Little-Endian — Visual Explainer</title>
+<style>
+  :root {
+    --bg: #0a0e17;
+    --surface: #111827;
+    --surface2: #1a2234;
+    --border: #2a3650;
+    --text: #e2e8f0;
+    --text-dim: #8892a8;
+    --accent: #60a5fa;
+    --green: #34d399;
+    --yellow: #fbbf24;
+    --orange: #fb923c;
+    --red: #f87171;
+    --purple: #a78bfa;
+    --pink: #f472b6;
+    --cyan: #22d3ee;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Inter', -apple-system, sans-serif;
+    padding: 2rem;
+    line-height: 1.6;
+  }
+  .container { max-width: 1000px; margin: 0 auto; }
+  h1 {
+    font-size: 1.8rem;
+    background: linear-gradient(135deg, var(--accent), var(--cyan));
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    margin-bottom: 0.3rem;
+  }
+  .subtitle { color: var(--text-dim); font-size: 0.9rem; margin-bottom: 2rem; font-family: 'JetBrains Mono', monospace; }
+
+  /* Input area */
+  .input-area {
+    display: flex;
+    gap: 1rem;
+    margin-bottom: 2rem;
+    flex-wrap: wrap;
+    align-items: flex-end;
+  }
+  .input-group { display: flex; flex-direction: column; gap: 0.3rem; }
+  .input-group label { font-size: 0.75rem; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.05em; }
+  .input-group input {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 0.6rem 1rem;
+    border-radius: 8px;
+    font-size: 1.1rem;
+    font-family: 'JetBrains Mono', monospace;
+    width: 180px;
+    outline: none;
+    transition: border-color 0.2s;
+  }
+  .input-group input:focus { border-color: var(--accent); }
+  .preset-btns { display: flex; gap: 0.4rem; flex-wrap: wrap; }
+  .preset-btn {
+    padding: 0.5rem 0.8rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text-dim);
+    border-radius: 6px;
+    font-size: 0.8rem;
+    cursor: pointer;
+    font-family: 'JetBrains Mono', monospace;
+    transition: all 0.2s;
+  }
+  .preset-btn:hover { border-color: var(--accent); color: var(--text); }
+
+  /* Panels */
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    margin-bottom: 1.5rem;
+    overflow: hidden;
+  }
+  .panel-header {
+    padding: 0.7rem 1rem;
+    background: var(--surface2);
+    border-bottom: 1px solid var(--border);
+    font-size: 0.78rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-dim);
+  }
+  .panel-body { padding: 1.2rem; }
+
+  /* Memory layout */
+  .memory-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 1.5rem;
+  }
+  .memory-label {
+    font-size: 0.85rem;
+    font-weight: 600;
+    min-width: 120px;
+    text-align: right;
+    color: var(--text-dim);
+  }
+  .memory-cells {
+    display: flex;
+    gap: 2px;
+  }
+  .memory-cell {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+  }
+  .cell-addr {
+    font-size: 0.6rem;
+    color: var(--text-dim);
+    font-family: 'JetBrains Mono', monospace;
+  }
+  .cell-box {
+    width: 56px;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 4px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.85rem;
+    font-weight: 600;
+    border: 1px solid;
+    transition: all 0.3s;
+  }
+  .cell-significance {
+    font-size: 0.58rem;
+    color: var(--text-dim);
+    font-family: 'JetBrains Mono', monospace;
+  }
+  .cell-box.msb { background: rgba(96,165,250,0.15); border-color: rgba(96,165,250,0.4); color: var(--accent); }
+  .cell-box.lsb { background: rgba(167,139,250,0.15); border-color: rgba(167,139,250,0.4); color: var(--purple); }
+  .cell-box.mid { background: rgba(136,146,168,0.08); border-color: rgba(136,146,168,0.2); color: var(--text); }
+  .cell-box.highlight { box-shadow: 0 0 12px rgba(251,191,36,0.4); border-color: var(--yellow); }
+
+  .arrow-label {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin: 0.3rem 0 0.3rem 130px;
+    font-size: 0.75rem;
+    color: var(--text-dim);
+  }
+  .arrow-line {
+    flex: 1;
+    height: 1px;
+    max-width: 420px;
+  }
+  .arrow-line-left { background: linear-gradient(to right, var(--accent), transparent); }
+  .arrow-line-right { background: linear-gradient(to left, var(--purple), transparent); }
+
+  /* Comparison */
+  .compare-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1.5rem;
+    margin-bottom: 1.5rem;
+  }
+  .compare-panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .compare-header {
+    padding: 0.6rem 1rem;
+    background: var(--surface2);
+    border-bottom: 1px solid var(--border);
+    font-size: 0.78rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  .compare-header.big { color: var(--green); }
+  .compare-header.little { color: var(--orange); }
+  .compare-body { padding: 1rem; }
+
+  .compare-step {
+    display: flex;
+    gap: 0.8rem;
+    margin-bottom: 0.8rem;
+    align-items: flex-start;
+  }
+  .step-num {
+    min-width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.7rem;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+  .step-num.green { background: rgba(52,211,153,0.15); color: var(--green); }
+  .step-num.orange { background: rgba(251,191,36,0.15); color: var(--orange); }
+  .step-text {
+    font-size: 0.82rem;
+    line-height: 1.5;
+    font-family: 'JetBrains Mono', monospace;
+  }
+  .step-text .val { font-weight: 700; }
+  .step-text .correct { color: var(--green); }
+  .step-text .wrong { color: var(--red); }
+
+  /* Analogy */
+  .analogy {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.5rem;
+    margin-bottom: 1.5rem;
+    border-left: 3px solid var(--yellow);
+  }
+  .analogy-title { font-weight: 700; color: var(--yellow); margin-bottom: 0.5rem; font-size: 0.95rem; }
+  .analogy-text { color: var(--text-dim); font-size: 0.9rem; line-height: 1.7; }
+  .analogy-text code {
+    background: rgba(96,165,250,0.12);
+    color: var(--cyan);
+    padding: 0.1em 0.4em;
+    border-radius: 4px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.85em;
+  }
+
+  /* Number breakdown */
+  .number-breakdown {
+    background: var(--bg);
+    border-radius: 8px;
+    padding: 1rem;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.82rem;
+    line-height: 2;
+    margin-bottom: 1rem;
+    overflow-x: auto;
+  }
+  .nb-label { color: var(--text-dim); }
+  .nb-hex { color: var(--accent); }
+  .nb-bin { color: var(--purple); }
+  .nb-dec { color: var(--green); }
+
+  .verdict {
+    padding: 0.8rem 1rem;
+    border-radius: 8px;
+    font-size: 0.85rem;
+    font-family: 'JetBrains Mono', monospace;
+    margin-top: 0.5rem;
+  }
+  .verdict.correct { background: rgba(52,211,153,0.1); border: 1px solid rgba(52,211,153,0.3); color: var(--green); }
+  .verdict.wrong { background: rgba(248,113,113,0.1); border: 1px solid rgba(248,113,113,0.3); color: var(--red); }
+
+  @media (max-width: 768px) {
+    .compare-grid { grid-template-columns: 1fr; }
+    body { padding: 1rem; }
+    .memory-row { flex-direction: column; align-items: flex-start; }
+    .memory-label { text-align: left; min-width: auto; }
+    .arrow-label { margin-left: 0; }
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>Big-Endian vs Little-Endian</h1>
+  <div class="subtitle">how numbers are laid out in memory, byte by byte</div>
+
+  <!-- Analogy -->
+  <div class="analogy">
+    <div class="analogy-title">Think of it like writing a number on paper</div>
+    <div class="analogy-text">
+      The number <code>1,234</code> — you naturally write the <strong>big digit first</strong>: 1 then 2 then 3 then 4.
+      That's <strong>big-endian</strong>: the most significant part comes first in memory.<br><br>
+      Now imagine writing it backwards: 4 then 3 then 2 then 1 → <code>4321</code>.
+      That's <strong>little-endian</strong>: the least significant part comes first in memory.<br><br>
+      Both represent the same number. The difference is only <strong>which end you start from</strong> when laying bytes into memory addresses.
+    </div>
+  </div>
+
+  <!-- Input -->
+  <div class="input-area">
+    <div class="input-group">
+      <label>Enter a number</label>
+      <input type="number" id="numInput" value="10" min="0" max="4294967295">
+    </div>
+    <div class="input-group">
+      <label>Presets</label>
+      <div class="preset-btns">
+        <button class="preset-btn" onclick="setNum(10)">10</button>
+        <button class="preset-btn" onclick="setNum(20)">20</button>
+        <button class="preset-btn" onclick="setNum(256)">256</button>
+        <button class="preset-btn" onclick="setNum(1000)">1000</button>
+        <button class="preset-btn" onclick="setNum(65535)">65535</button>
+        <button class="preset-btn" onclick="setNum(16777216)">16M</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Number breakdown -->
+  <div class="panel">
+    <div class="panel-header">Number Breakdown</div>
+    <div class="panel-body">
+      <div class="number-breakdown" id="numBreakdown"></div>
+    </div>
+  </div>
+
+  <!-- Memory layout -->
+  <div class="panel">
+    <div class="panel-header">Memory Layout (4 bytes / uint32) — reading left to right like the LSM engine does</div>
+    <div class="panel-body" id="memoryPanel"></div>
+  </div>
+
+  <!-- Comparison: sort two numbers -->
+  <div class="panel">
+    <div class="panel-header">Why It Matters — Sorting Two Numbers by Raw Bytes</div>
+    <div class="panel-body" id="sortPanel"></div>
+  </div>
+
+  <!-- Bottom comparison -->
+  <div class="compare-grid" id="compareGrid"></div>
+</div>
+
+<script>
+const numInput = document.getElementById('numInput');
+numInput.addEventListener('input', render);
+
+function setNum(n) {
+  numInput.value = n;
+  render();
+}
+
+function toBytes(n) {
+  // 4 bytes, uint32
+  return [
+    (n >>> 24) & 0xFF,
+    (n >>> 16) & 0xFF,
+    (n >>> 8) & 0xFF,
+    n & 0xFF
+  ];
+}
+
+function hex(b) { return b.toString(16).toUpperCase().padStart(2, '0'); }
+
+function render() {
+  let n = parseInt(numInput.value) || 0;
+  if (n < 0) n = 0;
+  if (n > 4294967295) n = 4294967295;
+
+  const bigE = toBytes(n);        // [MSB, ..., LSB]
+  const littleE = [...bigE].reverse(); // [LSB, ..., MSB]
+
+  // Number breakdown
+  document.getElementById('numBreakdown').innerHTML = `
+    <span class="nb-label">Decimal:</span>  <span class="nb-dec">${n.toLocaleString()}</span>
+    <br><span class="nb-label">Hex:    </span>  <span class="nb-hex">0x${n.toString(16).toUpperCase().padStart(8, '0')}</span>
+    <br><span class="nb-label">Binary: </span>  <span class="nb-bin">${n.toString(2).padStart(32, '0').replace(/(.{8})/g, '$1 ').trim()}</span>
+    <br><span class="nb-label">Bytes:  </span>  <span class="nb-hex">[${bigE.map(b => '0x' + hex(b)).join(', ')}]</span>
+    <br><br><span class="nb-label">Most Significant Byte (MSB):</span>  <span class="nb-hex">0x${hex(bigE[0])}</span>  <span class="nb-label">← carries the highest powers (× 2²⁴)</span>
+    <br><span class="nb-label">Least Significant Byte (LSB):</span> <span class="nb-hex">0x${hex(bigE[3])}</span>  <span class="nb-label">← carries the lowest powers (× 2⁰)</span>
+  `;
+
+  // Memory layout
+  const memPanel = document.getElementById('memoryPanel');
+  memPanel.innerHTML = `
+    ${renderMemRow('Big-Endian', bigE, true)}
+    <div class="arrow-label">
+      <div class="arrow-line arrow-line-left"></div>
+      <span>MSB first → reads "importance" order, left to right</span>
+    </div>
+    <div style="height: 1rem"></div>
+    ${renderMemRow('Little-Endian', littleE, false)}
+    <div class="arrow-label">
+      <div class="arrow-line arrow-line-right"></div>
+      <span>LSB first → "importance" is reversed vs read order</span>
+    </div>
+  `;
+
+  // Sort comparison with a second number
+  const n2 = n < 256 ? 256 : n + 1;
+  renderSortComparison(n, n2);
+
+  // Side-by-side panels
+  renderCompare(n);
+}
+
+function renderMemRow(label, bytes, isBigEndian) {
+  const labels = isBigEndian
+    ? ['MSB', '', '', 'LSB']
+    : ['LSB', '', '', 'MSB'];
+
+  const classes = isBigEndian
+    ? ['msb', 'mid', 'mid', 'lsb']
+    : ['lsb', 'mid', 'mid', 'msb'];
+
+  return `
+    <div class="memory-row">
+      <div class="memory-label">${label}:</div>
+      <div class="memory-cells">
+        ${bytes.map((b, i) => `
+          <div class="memory-cell">
+            <div class="cell-addr">addr+${i}</div>
+            <div class="cell-box ${classes[i]}">0x${hex(b)}</div>
+            <div class="cell-significance">${labels[i]}</div>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+  `;
+}
+
+function renderSortComparison(a, b) {
+  const bigA = toBytes(a);
+  const bigB = toBytes(b);
+  const litA = [...bigA].reverse();
+  const litB = [...bigB].reverse();
+
+  // Find first differing byte for big-endian
+  let bigDiffIdx = -1;
+  let bigResult = '=';
+  for (let i = 0; i < 4; i++) {
+    if (bigA[i] !== bigB[i]) {
+      bigDiffIdx = i;
+      bigResult = bigA[i] < bigB[i] ? '<' : '>';
+      break;
+    }
+  }
+
+  // Find first differing byte for little-endian
+  let litDiffIdx = -1;
+  let litResult = '=';
+  for (let i = 0; i < 4; i++) {
+    if (litA[i] !== litB[i]) {
+      litDiffIdx = i;
+      litResult = litA[i] < litB[i] ? '<' : '>';
+      break;
+    }
+  }
+
+  const numericResult = a < b ? '<' : a > b ? '>' : '=';
+  const bigCorrect = bigResult === numericResult;
+  const litCorrect = litResult === numericResult;
+
+  const panel = document.getElementById('sortPanel');
+  panel.innerHTML = `
+    <div style="font-size:0.85rem;color:var(--text-dim);margin-bottom:1rem">
+      Comparing <strong style="color:var(--accent)">${a.toLocaleString()}</strong> vs <strong style="color:var(--cyan)">${b.toLocaleString()}</strong> —
+      numerically: ${a.toLocaleString()} ${numericResult} ${b.toLocaleString()}
+    </div>
+
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:1.5rem">
+      <div>
+        <div style="font-size:0.78rem;font-weight:600;color:var(--green);margin-bottom:0.7rem;text-transform:uppercase;letter-spacing:0.05em">BIG-ENDIAN byte comparison</div>
+        ${renderByteComparison(bigA, bigB, bigDiffIdx, 'big')}
+        <div class="verdict ${bigCorrect ? 'correct' : 'wrong'}">
+          Byte[${bigDiffIdx}]: 0x${hex(bigA[bigDiffIdx])} ${bigResult} 0x${hex(bigB[bigDiffIdx])}
+          → concludes ${a} ${bigResult} ${b} — ${bigCorrect ? 'CORRECT ✓' : 'WRONG ✗'}
+        </div>
+      </div>
+      <div>
+        <div style="font-size:0.78rem;font-weight:600;color:var(--orange);margin-bottom:0.7rem;text-transform:uppercase;letter-spacing:0.05em">LITTLE-ENDIAN byte comparison</div>
+        ${renderByteComparison(litA, litB, litDiffIdx, 'little')}
+        <div class="verdict ${litCorrect ? 'correct' : 'wrong'}">
+          Byte[${litDiffIdx}]: 0x${hex(litA[litDiffIdx])} ${litResult} 0x${hex(litB[litDiffIdx])}
+          → concludes ${a} ${litResult} ${b} — ${litCorrect ? 'CORRECT ✗' : 'WRONG ✗'}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderByteComparison(bytesA, bytesB, diffIdx, type) {
+  let html = '<div style="font-family: JetBrains Mono, monospace; font-size: 0.78rem; line-height: 2.2">';
+  for (let i = 0; i < 4; i++) {
+    const isDiff = i === diffIdx;
+    const match = bytesA[i] === bytesB[i];
+    const color = isDiff ? 'var(--yellow)' : match ? 'var(--text-dim)' : 'var(--text)';
+    const arrow = isDiff ? ' ← first difference!' : match ? ' (equal, continue...)' : '';
+    html += `<div style="color:${color}${isDiff ? ';font-weight:700' : ''}">
+      Byte[${i}]: 0x${hex(bytesA[i])} vs 0x${hex(bytesB[i])}${arrow}
+    </div>`;
+    if (isDiff) break;
+  }
+  html += '</div>';
+  return html;
+}
+
+function renderCompare(n) {
+  const bigE = toBytes(n);
+  const litE = [...bigE].reverse();
+
+  document.getElementById('compareGrid').innerHTML = `
+    <div class="compare-panel">
+      <div class="compare-header big">Big-Endian (used in MVCC)</div>
+      <div class="compare-body">
+        <div class="compare-step">
+          <div class="step-num green">1</div>
+          <div class="step-text">MSB goes to address 0 (leftmost)<br>
+            <span class="val" style="color:var(--accent)">[${bigE.map(b => '0x' + hex(b)).join(' ')}]</span>
+          </div>
+        </div>
+        <div class="compare-step">
+          <div class="step-num green">2</div>
+          <div class="step-text">LSM reads left to right: sees the <strong>most important</strong> byte first</div>
+        </div>
+        <div class="compare-step">
+          <div class="step-num green">3</div>
+          <div class="step-text">
+            Byte comparison = numeric comparison<br>
+            <span class="correct">→ Sorting raw bytes gives correct numeric order ✓</span>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="compare-panel">
+      <div class="compare-header little">Little-Endian (what x86 CPUs use)</div>
+      <div class="compare-body">
+        <div class="compare-step">
+          <div class="step-num orange">1</div>
+          <div class="step-text">LSB goes to address 0 (leftmost)<br>
+            <span class="val" style="color:var(--orange)">[${litE.map(b => '0x' + hex(b)).join(' ')}]</span>
+          </div>
+        </div>
+        <div class="compare-step">
+          <div class="step-num orange">2</div>
+          <div class="step-text">LSM reads left to right: sees the <strong>least important</strong> byte first</div>
+        </div>
+        <div class="compare-step">
+          <div class="step-num orange">3</div>
+          <div class="step-text">
+            Byte comparison ≠ numeric comparison<br>
+            <span class="wrong">→ Sorting raw bytes gives WRONG numeric order ✗</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+render();
+</script>
+</body>
+</html>

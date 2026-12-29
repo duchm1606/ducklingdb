@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Thumbnail — MVCC</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600;700&family=IBM+Plex+Sans:ital,wght@0,400;0,600;1,400&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: #e8e8e8;
+    display: flex; align-items: center; justify-content: center; min-height: 100vh;
+    font-family: 'IBM Plex Mono', monospace;
+  }
+
+  .card {
+    width: 1200px; height: 630px;
+    background: #ffffff;
+    position: relative; overflow: hidden;
+  }
+
+  /* Grid texture */
+  .grid {
+    position: absolute; inset: 0;
+    background-image:
+      linear-gradient(#e8eaf0 1px, transparent 1px),
+      linear-gradient(90deg, #e8eaf0 1px, transparent 1px);
+    background-size: 40px 40px;
+    opacity: 0.55;
+  }
+
+  .top-bar {
+    position: absolute; top: 0; left: 0; right: 0;
+    height: 5px; background: #111;
+  }
+
+  /* LEFT CONTENT */
+  .content {
+    position: absolute; left: 72px; top: 0; bottom: 0; width: 530px;
+    display: flex; flex-direction: column; justify-content: center;
+    z-index: 10;
+  }
+
+  .eyebrow {
+    font-size: 11.5px; font-weight: 600; letter-spacing: 0.16em;
+    text-transform: uppercase; color: #0d7a50; margin-bottom: 18px;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .eyebrow::before {
+    content: ''; display: inline-block; width: 20px; height: 2px; background: #0d7a50;
+  }
+
+  h1 {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 60px; font-weight: 700; line-height: 1.0;
+    color: #0f1120; letter-spacing: -2.5px; margin-bottom: 22px;
+  }
+  h1 .hl { color: #0d7a50; }
+
+  .handle {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 13px; font-weight: 400;
+    color: #a0a8c4; letter-spacing: 0.04em;
+  }
+
+  /* DIVIDER */
+  .divider {
+    position: absolute; left: 650px; top: 60px; bottom: 60px; width: 1px;
+    background: linear-gradient(to bottom, transparent, #dde1ed 15%, #dde1ed 85%, transparent);
+    z-index: 5;
+  }
+
+  /* RIGHT VISUAL */
+  .visual {
+    position: absolute; right: 0; top: 0; bottom: 0; left: 660px;
+    display: flex; align-items: center; justify-content: center;
+    z-index: 10; padding: 40px 44px 40px 36px;
+  }
+
+  /* ── VERSION CHAIN DIAGRAM ── */
+  .vc-wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .vc-title {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 9px; font-weight: 600;
+    letter-spacing: 0.14em; text-transform: uppercase;
+    color: #a0a8c4; margin-bottom: 4px;
+  }
+
+  /* Row: account label + versions */
+  .vc-row {
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .vc-acct {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 10px; color: #a0a8c4;
+    width: 58px; flex-shrink: 0;
+    display: flex; align-items: center;
+    justify-content: flex-end;
+    padding-right: 6px;
+  }
+
+  .vc-versions {
+    display: flex; align-items: center; gap: 4px; flex: 1;
+  }
+
+  .vc-ver {
+    border-radius: 5px;
+    border: 1.5px solid;
+    padding: 6px 10px;
+    flex: 1;
+    min-width: 0;
+  }
+  .vc-ver-label {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 8.5px; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 0.1em;
+    margin-bottom: 3px;
+  }
+  .vc-ver-body {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 9.5px; line-height: 1.55;
+  }
+
+  /* old / deleted version */
+  .vc-old {
+    background: #fdf5e6; border-color: #e8cca0; opacity: 0.80;
+  }
+  .vc-old .vc-ver-label { color: #a0620a; }
+  .vc-old .vc-ver-body  { color: #c07820; }
+
+  /* new / live version */
+  .vc-new {
+    background: #edfaf3; border-color: #a8ddc5;
+  }
+  .vc-new .vc-ver-label { color: #0d7a50; }
+  .vc-new .vc-ver-body  { color: #0a6040; }
+
+  .vc-arrow {
+    font-size: 14px; color: #c0c4d0; flex-shrink: 0;
+    display: flex; align-items: center;
+  }
+
+  /* Snapshot bar */
+  .vc-snapshot {
+    margin-top: 6px;
+    background: #eaf1fb; border: 1.5px solid #b0c9ee;
+    border-radius: 5px; padding: 7px 10px 7px 68px;
+  }
+  .vc-snapshot-label {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 8.5px; font-weight: 600; text-transform: uppercase;
+    letter-spacing: 0.1em; color: #1a56b0; margin-bottom: 2px;
+  }
+  .vc-snapshot-body {
+    font-family: 'IBM Plex Sans', sans-serif;
+    font-size: 9.5px; color: #3060a0; line-height: 1.45;
+  }
+
+  /* txid legend */
+  .vc-legend {
+    display: flex; gap: 12px; margin-top: 8px; padding-left: 64px;
+  }
+  .vc-leg-item {
+    display: flex; align-items: center; gap: 5px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 9px; color: #a0a8c4;
+  }
+  .vc-leg-dot {
+    width: 8px; height: 8px; border-radius: 2px;
+  }
+  .dot-old { background: #e8cca0; }
+  .dot-new { background: #a8ddc5; }
+  .dot-snap { background: #b0c9ee; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="grid"></div>
+  <div class="top-bar"></div>
+
+  <!-- LEFT: title -->
+  <div class="content">
+    <div class="eyebrow">Databases · Concurrency</div>
+    <h1>How <span class="hl">MVCC</span><br>Really Works</h1>
+    <p class="handle">core_dumped · databases series</p>
+  </div>
+
+  <div class="divider"></div>
+
+  <!-- RIGHT: version chain diagram -->
+  <div class="visual">
+    <div class="vc-wrap">
+      <div class="vc-title">row version chain — account #42</div>
+
+      <!-- Row: two versions of account #42 -->
+      <div class="vc-row">
+        <div class="vc-acct">acct #42</div>
+        <div class="vc-versions">
+          <div class="vc-ver vc-old">
+            <div class="vc-ver-label">v1 · superseded</div>
+            <div class="vc-ver-body">
+              balance: $500<br>
+              created_by: txid 5<br>
+              deleted_by: txid 13
+            </div>
+          </div>
+          <div class="vc-arrow">→</div>
+          <div class="vc-ver vc-new">
+            <div class="vc-ver-label">v2 · current</div>
+            <div class="vc-ver-body">
+              balance: $400<br>
+              created_by: txid 13<br>
+              deleted_by: —
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Row: two versions of account #1 -->
+      <div class="vc-row">
+        <div class="vc-acct">acct #1</div>
+        <div class="vc-versions">
+          <div class="vc-ver vc-old">
+            <div class="vc-ver-label">v1 · superseded</div>
+            <div class="vc-ver-body">
+              balance: $200<br>
+              created_by: txid 5<br>
+              deleted_by: txid 13
+            </div>
+          </div>
+          <div class="vc-arrow">→</div>
+          <div class="vc-ver vc-new">
+            <div class="vc-ver-label">v2 · current</div>
+            <div class="vc-ver-body">
+              balance: $300<br>
+              created_by: txid 13<br>
+              deleted_by: —
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Snapshot explanation -->
+      <div class="vc-snapshot">
+        <div class="vc-snapshot-label">txid 12 snapshot (started before txid 13)</div>
+        <div class="vc-snapshot-body">sees v1 of both rows — reads never block writes</div>
+      </div>
+
+      <!-- Legend -->
+      <div class="vc-legend">
+        <div class="vc-leg-item"><div class="vc-leg-dot dot-old"></div>old version</div>
+        <div class="vc-leg-item"><div class="vc-leg-dot dot-new"></div>live version</div>
+        <div class="vc-leg-item"><div class="vc-leg-dot dot-snap"></div>snapshot reader</div>
+      </div>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>

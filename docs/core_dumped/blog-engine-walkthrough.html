@@ -1,0 +1,1233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Core Dumped — How DucklingDB Turns Your Data Into Bytes on Disk</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:ital,wght@0,400;0,600;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;1,400&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg:         #ffffff;
+    --surface:    #f5f6fa;
+    --surface2:   #edf0f7;
+    --border:     #dde1ed;
+    --green:      #0d7a50;
+    --green-dim:  #0d7a50;
+    --amber:      #a0620a;
+    --blue:       #1a56b0;
+    --red:        #c0392b;
+    --purple:     #6b3fa0;
+    --text:       #1a1d2e;
+    --text-muted: #5a6080;
+    --text-dim:   #a0a8c4;
+    --code-bg:    #f3f4f8;
+    --radius:     6px;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'IBM Plex Sans', sans-serif;
+    font-size: 16px;
+    line-height: 1.8;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  header {
+    border-bottom: 1px solid var(--border);
+    padding: 1rem 0;
+  }
+  .header-inner {
+    max-width: 760px; margin: 0 auto; padding: 0 2rem;
+    display: flex; align-items: center; gap: 1rem;
+  }
+  .logo {
+    font-family: 'IBM Plex Mono', monospace; font-weight: 600;
+    font-size: 15px; color: var(--green); letter-spacing: -0.5px;
+  }
+  .logo span { color: var(--text-muted); }
+  .tag {
+    font-family: 'IBM Plex Mono', monospace; font-size: 11px;
+    padding: 3px 8px; background: var(--surface2);
+    border: 1px solid var(--border); border-radius: 3px;
+    color: var(--text-muted); letter-spacing: 0.05em; text-transform: uppercase;
+  }
+
+  .container { max-width: 760px; margin: 0 auto; padding: 0 2rem 6rem; }
+  p { margin-bottom: 1.4rem; }
+
+  /* Hero */
+  .hero {
+    padding: 4rem 0 3rem;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 3rem;
+  }
+  .hero-meta {
+    font-family: 'IBM Plex Mono', monospace; font-size: 12px;
+    color: var(--text-muted); letter-spacing: 0.06em; text-transform: uppercase;
+    margin-bottom: 1.25rem; display: flex; gap: 1.5rem; align-items: center;
+    flex-wrap: wrap;
+  }
+  .hero-meta .dot {
+    width: 6px; height: 6px; border-radius: 50%; background: var(--green);
+    display: inline-block; animation: blink 1.2s step-end infinite;
+  }
+  @keyframes blink { 0%,100%{opacity:1} 50%{opacity:0} }
+
+  h1 {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: clamp(1.8rem, 5vw, 2.8rem); font-weight: 600;
+    line-height: 1.15; color: #1a1d2e; letter-spacing: -1px; margin-bottom: 1.25rem;
+  }
+  h1 .accent { color: var(--green); }
+  .subtitle { font-size: 17px; color: var(--text-muted); line-height: 1.7; max-width: 600px; }
+
+  /* Headings */
+  h2 {
+    font-family: 'IBM Plex Mono', monospace; font-size: 1.2rem; font-weight: 600;
+    color: var(--amber); margin: 3rem 0 1rem; letter-spacing: -0.3px;
+    display: flex; align-items: center; gap: 0.6rem;
+  }
+  h2::before { content: '##'; color: var(--text-dim); font-size: 0.9rem; }
+
+  h3 {
+    font-family: 'IBM Plex Mono', monospace; font-size: 1rem; font-weight: 600;
+    color: var(--blue); margin: 2rem 0 0.75rem;
+  }
+  h3::before { content: '> '; color: var(--text-dim); }
+
+  /* Inline text */
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  strong { color: #0f1120; font-weight: 500; }
+  em { color: var(--purple); font-style: italic; }
+
+  /* Code */
+  code {
+    font-family: 'IBM Plex Mono', monospace; font-size: 0.85em;
+    background: var(--surface2); color: #0d6b3f;
+    padding: 2px 6px; border-radius: 3px; border: 1px solid var(--border);
+  }
+  pre {
+    background: var(--code-bg); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 1.5rem; overflow-x: auto;
+    margin: 1.5rem 0; position: relative;
+  }
+  pre .lang-badge {
+    position: absolute; top: 0.6rem; right: 0.75rem;
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px;
+    text-transform: uppercase; letter-spacing: 0.1em; color: var(--text-dim);
+  }
+  pre code {
+    background: none; border: none; padding: 0;
+    font-size: 13.5px; color: #2c3050; line-height: 1.7;
+  }
+  .kw  { color: #6b3fa0; }
+  .fn  { color: #1a56b0; }
+  .str { color: #a0620a; }
+  .cm  { color: #9aa0be; font-style: italic; }
+  .num { color: #0d7a50; }
+  .typ { color: #1a8060; }
+
+  /* Callout boxes */
+  .callout {
+    background: var(--surface); border-left: 3px solid var(--green);
+    border-radius: 0 var(--radius) var(--radius) 0;
+    padding: 1rem 1.25rem; margin: 1.5rem 0;
+  }
+  .callout.warn  { border-color: var(--amber); }
+  .callout.info  { border-color: var(--blue); }
+  .callout.tip   { border-color: var(--purple); }
+  .callout-label {
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 0.5rem;
+    color: var(--green);
+  }
+  .callout.warn .callout-label { color: var(--amber); }
+  .callout.info .callout-label { color: var(--blue); }
+  .callout.tip  .callout-label { color: var(--purple); }
+  .callout p { margin-bottom: 0; }
+
+  /* Section divider */
+  .section-divider {
+    display: flex; align-items: center; gap: 1rem;
+    margin: 3rem 0; color: var(--text-dim);
+    font-family: 'IBM Plex Mono', monospace; font-size: 12px;
+  }
+  .section-divider::before, .section-divider::after {
+    content: ''; flex: 1; height: 1px; background: var(--border);
+  }
+
+  /* Footer */
+  footer { border-top: 1px solid var(--border); margin-top: 4rem; padding: 2rem 0; }
+  .footer-inner {
+    max-width: 760px; margin: 0 auto; padding: 0 2rem;
+    display: flex; justify-content: space-between; align-items: center;
+    font-family: 'IBM Plex Mono', monospace; font-size: 12px; color: var(--text-dim);
+  }
+  .footer-inner span { color: var(--green); }
+
+  /* ── ARCHITECTURE DIAGRAM ── */
+  .arch-diagram {
+    margin: 2rem 0; overflow-x: auto;
+  }
+  .arch-inner {
+    display: flex; flex-direction: column; align-items: center; gap: 0; min-width: 400px;
+  }
+  .arch-layer {
+    width: 100%; max-width: 480px;
+    border: 1.5px solid var(--border);
+    padding: 12px 20px;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 13px;
+    text-align: center;
+    position: relative;
+  }
+  .arch-layer + .arch-layer { margin-top: -1.5px; }
+  .arch-layer .arch-label {
+    font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em;
+    display: block; margin-bottom: 2px;
+  }
+  .arch-layer .arch-name { font-weight: 600; font-size: 14px; }
+  .arch-arrow {
+    font-size: 18px; color: var(--text-dim); margin: 4px 0;
+  }
+  .layer-mvcc { background: #f4f0fb; border-color: #c4b0e8; }
+  .layer-mvcc .arch-label { color: var(--purple); }
+  .layer-mvcc .arch-name { color: var(--purple); }
+  .layer-lsm { background: #edfaf3; border-color: #a8ddc5; }
+  .layer-lsm .arch-label { color: var(--green); }
+  .layer-lsm .arch-name { color: var(--green); }
+  .layer-future { background: var(--surface); }
+  .layer-future .arch-label { color: var(--text-dim); }
+  .layer-future .arch-name { color: var(--text-muted); }
+  .arch-caption {
+    font-family: 'IBM Plex Mono', monospace; font-size: 11px;
+    color: var(--text-muted); text-align: center; margin-top: 0.75rem;
+  }
+
+  /* ── ENGINE INTERFACE DIAGRAM ── */
+  .iface-box {
+    background: var(--surface); border: 1.5px solid var(--border);
+    border-radius: var(--radius); padding: 1.25rem 1.5rem;
+    margin: 1.5rem 0; font-family: 'IBM Plex Mono', monospace;
+  }
+  .iface-title {
+    font-size: 13px; font-weight: 600; color: var(--green);
+    letter-spacing: 0.05em; text-transform: uppercase;
+    margin-bottom: 0.75rem; padding-bottom: 0.5rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .iface-row {
+    display: flex; align-items: baseline; gap: 12px;
+    font-size: 12.5px; padding: 4px 0; color: var(--text-muted);
+  }
+  .iface-method { color: var(--blue); font-weight: 600; min-width: 150px; }
+  .iface-desc { color: var(--text-muted); font-size: 12px; }
+
+  /* ── FLOW DIAGRAMS ── */
+  .flow-diagram {
+    margin: 2rem 0; overflow-x: auto;
+  }
+  .flow-inner {
+    display: flex; align-items: center; gap: 0; min-width: 500px;
+    flex-wrap: nowrap;
+  }
+  .flow-step {
+    border: 1.5px solid var(--border); border-radius: var(--radius);
+    padding: 10px 16px; flex-shrink: 0;
+    font-family: 'IBM Plex Mono', monospace;
+    text-align: center; min-width: 100px;
+  }
+  .flow-step-label {
+    font-size: 9px; text-transform: uppercase; letter-spacing: 0.1em;
+    margin-bottom: 4px; display: block;
+  }
+  .flow-step-name {
+    font-size: 12px; font-weight: 600;
+  }
+  .flow-arrow {
+    font-size: 20px; color: var(--text-dim); padding: 0 6px; flex-shrink: 0;
+  }
+  .step-wal { background: #fdf5e6; border-color: #e8cca0; }
+  .step-wal .flow-step-label { color: var(--amber); }
+  .step-wal .flow-step-name { color: var(--amber); }
+  .step-mem { background: #edfaf3; border-color: #a8ddc5; }
+  .step-mem .flow-step-label { color: var(--green); }
+  .step-mem .flow-step-name { color: var(--green); }
+  .step-sst { background: #eaf1fb; border-color: #b0c9ee; }
+  .step-sst .flow-step-label { color: var(--blue); }
+  .step-sst .flow-step-name { color: var(--blue); }
+  .step-disk { background: #f4f0fb; border-color: #c4b0e8; }
+  .step-disk .flow-step-label { color: var(--purple); }
+  .step-disk .flow-step-name { color: var(--purple); }
+
+  /* ── SKIP LIST DIAGRAM (CSS Grid) ── */
+  .skiplist-diagram {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 1.5rem 1.5rem 0.75rem; margin: 2rem 0;
+    overflow-x: auto;
+  }
+  .sl-grid {
+    display: grid;
+    /* 14 cols: lvl HEAD →₁ A →₂ B →₃ C →₄ D →₅ E →₆ nil */
+    grid-template-columns: 62px 50px 1fr 34px 1fr 34px 1fr 34px 1fr 34px 1fr 34px 1fr 34px;
+    row-gap: 0;
+    min-width: 520px;
+    font-family: 'IBM Plex Mono', monospace;
+  }
+  .sl-grid > * {
+    display: flex; align-items: center; justify-content: center;
+    height: 38px;
+  }
+  .sl-lvl {
+    justify-content: flex-end; padding-right: 10px;
+    font-size: 11px; color: var(--text-dim); font-weight: 400;
+    letter-spacing: 0.02em;
+  }
+  .sl-head {
+    font-size: 13px; font-weight: 700; color: var(--purple);
+    background: #f4f0fb; border: 1.5px solid #c4b0e8; border-radius: 4px;
+    margin: 3px 0;
+  }
+  .sl-node {
+    font-size: 13px; font-weight: 700; color: var(--green);
+    background: #edfaf3; border: 1.5px solid #a8ddc5; border-radius: 4px;
+    margin: 3px 0;
+  }
+  .sl-nil {
+    font-size: 11px; color: var(--text-dim); font-weight: 400;
+    justify-content: flex-start;
+  }
+  .sl-arrow {
+    position: relative; color: var(--blue);
+  }
+  /* draw a horizontal line across the arrow cell */
+  .sl-arrow::before {
+    content: ''; position: absolute; top: 50%; left: 0; right: 0;
+    height: 1.5px; background: #b0c9ee;
+  }
+  .sl-arrow::after {
+    content: ''; position: absolute; top: 50%; right: 0;
+    width: 0; height: 0;
+    border-top: 4px solid transparent; border-bottom: 4px solid transparent;
+    border-left: 6px solid #b0c9ee;
+    margin-top: -4px;
+  }
+  /* bidirectional arrows for level 0 — line + arrowheads both ends */
+  .sl-arrow-bi {
+    position: relative; overflow: visible;
+  }
+  .sl-arrow-bi::before {
+    content: ''; position: absolute; top: 50%; left: 6px; right: 6px;
+    height: 1.5px; background: #8faad8;
+  }
+  .sl-arrow-bi::after {
+    /* right arrowhead */
+    content: ''; position: absolute; top: 50%; right: 0;
+    width: 0; height: 0;
+    border-top: 4px solid transparent; border-bottom: 4px solid transparent;
+    border-left: 6px solid #8faad8;
+    margin-top: -4px;
+  }
+  /* left arrowhead via an extra nested span */
+  .sl-bi-left {
+    position: absolute; top: 50%; left: 0;
+    width: 0; height: 0;
+    border-top: 4px solid transparent; border-bottom: 4px solid transparent;
+    border-right: 6px solid #8faad8;
+    margin-top: -4px;
+  }
+  /* empty cell — no connection at this level */
+  .sl-empty {}
+  /* dashed pass-through for levels where the node doesn't exist */
+  .sl-pass {
+    position: relative;
+  }
+  .sl-pass::before {
+    content: ''; position: absolute; top: 50%; left: 0; right: 0;
+    height: 1.5px; background: #b0c9ee;
+  }
+  .sl-label {
+    font-family: 'IBM Plex Mono', monospace; font-size: 11px;
+    color: var(--text-muted); text-align: center; margin-top: 0.25rem;
+    padding-bottom: 0.75rem;
+  }
+
+  /* ── SSTABLE FILE LAYOUT ── */
+  .file-layout {
+    display: flex; flex-direction: column; align-items: center;
+    margin: 2rem 0; gap: 0;
+  }
+  .file-section {
+    width: 100%; max-width: 500px;
+    border: 1.5px solid; padding: 14px 20px;
+    font-family: 'IBM Plex Mono', monospace;
+    text-align: center; position: relative;
+  }
+  .file-section + .file-section { margin-top: -1.5px; }
+  .file-section-label {
+    font-size: 10px; text-transform: uppercase; letter-spacing: 0.12em;
+    font-weight: 600; display: block; margin-bottom: 2px;
+  }
+  .file-section-desc {
+    font-size: 11px; opacity: 0.7;
+  }
+  .fs-data { background: #edfaf3; border-color: #a8ddc5; }
+  .fs-data .file-section-label { color: var(--green); }
+  .fs-data .file-section-desc { color: var(--green); }
+  .fs-index { background: #eaf1fb; border-color: #b0c9ee; }
+  .fs-index .file-section-label { color: var(--blue); }
+  .fs-index .file-section-desc { color: var(--blue); }
+  .fs-bloom { background: #f4f0fb; border-color: #c4b0e8; }
+  .fs-bloom .file-section-label { color: var(--purple); }
+  .fs-bloom .file-section-desc { color: var(--purple); }
+  .fs-footer { background: #fdf5e6; border-color: #e8cca0; }
+  .fs-footer .file-section-label { color: var(--amber); }
+  .fs-footer .file-section-desc { color: var(--amber); }
+  .file-caption {
+    font-family: 'IBM Plex Mono', monospace; font-size: 11px;
+    color: var(--text-muted); text-align: center; margin-top: 0.75rem;
+  }
+
+  /* ── READ PATH PRIORITY ── */
+  .read-path {
+    margin: 2rem 0;
+  }
+  .rp-step {
+    display: flex; align-items: stretch; margin-bottom: 6px;
+  }
+  .rp-num {
+    width: 32px; min-width: 32px;
+    display: flex; align-items: center; justify-content: center;
+    font-family: 'IBM Plex Mono', monospace; font-size: 14px; font-weight: 700;
+    border-radius: var(--radius) 0 0 var(--radius);
+  }
+  .rp-body {
+    flex: 1; padding: 10px 16px;
+    border: 1.5px solid; border-left: none;
+    border-radius: 0 var(--radius) var(--radius) 0;
+    font-family: 'IBM Plex Mono', monospace;
+  }
+  .rp-body-name { font-size: 13px; font-weight: 600; }
+  .rp-body-desc { font-size: 11px; opacity: 0.7; margin-top: 2px; }
+  .rp-1 .rp-num { background: #0d7a50; color: #fff; }
+  .rp-1 .rp-body { background: #edfaf3; border-color: #a8ddc5; color: var(--green); }
+  .rp-2 .rp-num { background: var(--blue); color: #fff; }
+  .rp-2 .rp-body { background: #eaf1fb; border-color: #b0c9ee; color: var(--blue); }
+  .rp-3 .rp-num { background: var(--purple); color: #fff; }
+  .rp-3 .rp-body { background: #f4f0fb; border-color: #c4b0e8; color: var(--purple); }
+  .rp-4 .rp-num { background: var(--amber); color: #fff; }
+  .rp-4 .rp-body { background: #fdf5e6; border-color: #e8cca0; color: var(--amber); }
+
+  /* ── COMPACTION BEFORE/AFTER ── */
+  .compact-viz {
+    display: flex; gap: 24px; margin: 2rem 0; flex-wrap: wrap;
+    justify-content: center;
+  }
+  .compact-panel {
+    flex: 1; min-width: 260px; max-width: 340px;
+    border: 1.5px solid var(--border); border-radius: var(--radius);
+    overflow: hidden;
+  }
+  .compact-panel-header {
+    font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 0.1em;
+    padding: 8px 14px; border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .compact-panel-header.before { color: var(--amber); }
+  .compact-panel-header.after { color: var(--green); }
+  .compact-level {
+    padding: 8px 14px; border-bottom: 1px solid var(--border);
+    font-family: 'IBM Plex Mono', monospace; font-size: 12px;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .compact-level:last-child { border-bottom: none; }
+  .cl-label {
+    font-size: 10px; font-weight: 600; color: var(--text-dim);
+    width: 24px; flex-shrink: 0; text-transform: uppercase;
+  }
+  .cl-files { display: flex; gap: 4px; flex-wrap: wrap; }
+  .cl-file {
+    padding: 3px 8px; border-radius: 3px; font-size: 11px; font-weight: 600;
+    border: 1px solid;
+  }
+  .cl-file-l0 { background: #eaf1fb; border-color: #b0c9ee; color: var(--blue); }
+  .cl-file-l1 { background: #f4f0fb; border-color: #c4b0e8; color: var(--purple); }
+  .cl-file-new { background: #edfaf3; border-color: #a8ddc5; color: var(--green); }
+  .cl-empty {
+    font-size: 11px; color: var(--text-dim); font-style: italic;
+  }
+
+  /* ── MVCC KEY ENCODING ── */
+  .key-encoding {
+    margin: 2rem 0;
+  }
+  .ke-row {
+    display: flex; align-items: stretch; margin-bottom: 6px;
+    font-family: 'IBM Plex Mono', monospace;
+  }
+  .ke-label {
+    width: 90px; min-width: 90px; font-size: 11px; font-weight: 600;
+    display: flex; align-items: center; justify-content: flex-end;
+    padding-right: 12px; color: var(--text-dim);
+    text-transform: uppercase; letter-spacing: 0.05em;
+  }
+  .ke-segments {
+    display: flex; flex: 1; gap: 0;
+  }
+  .ke-seg {
+    padding: 8px 12px; border: 1.5px solid; font-size: 11px;
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 600; text-align: center;
+  }
+  .ke-seg + .ke-seg { margin-left: -1.5px; }
+  .ke-seg-key { background: #edfaf3; border-color: #a8ddc5; color: var(--green); flex: 2; }
+  .ke-seg-sep { background: var(--surface); border-color: var(--border); color: var(--text-dim); min-width: 50px; }
+  .ke-seg-ts  { background: #eaf1fb; border-color: #b0c9ee; color: var(--blue); flex: 3; }
+  .ke-seg-none { background: #fafafa; border-color: var(--border); color: var(--text-dim); flex: 3; border-style: dashed; font-style: italic; font-weight: 400; }
+  .ke-order-arrow {
+    font-family: 'IBM Plex Mono', monospace; font-size: 11px;
+    color: var(--text-dim); padding: 2px 0 2px 102px;
+  }
+
+  /* ── MVCC READ FLOW ── */
+  .mvcc-flow {
+    margin: 2rem 0;
+  }
+  .mf-step {
+    display: flex; align-items: flex-start; gap: 12px; margin-bottom: 12px;
+  }
+  .mf-num {
+    width: 28px; height: 28px; min-width: 28px;
+    border-radius: 50%; display: flex; align-items: center; justify-content: center;
+    font-family: 'IBM Plex Mono', monospace; font-size: 13px; font-weight: 700;
+    background: var(--green); color: #fff; margin-top: 2px;
+  }
+  .mf-content {
+    flex: 1; border: 1.5px solid var(--border); border-radius: var(--radius);
+    padding: 10px 16px; background: var(--surface);
+  }
+  .mf-title {
+    font-family: 'IBM Plex Mono', monospace; font-size: 12px; font-weight: 600;
+    color: var(--green); margin-bottom: 4px;
+  }
+  .mf-desc {
+    font-size: 13px; color: var(--text-muted); line-height: 1.6;
+  }
+  .mf-branch {
+    margin-top: 6px; padding: 6px 10px; border-radius: 4px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 11px;
+    display: inline-block;
+  }
+  .mf-branch-ok { background: #edfaf3; color: var(--green); border: 1px solid #a8ddc5; }
+  .mf-branch-err { background: #fdf5e6; color: var(--amber); border: 1px solid #e8cca0; }
+  .mf-branch-block { background: #fce8e6; color: var(--red); border: 1px solid #e8a8a0; }
+
+  /* ── FULL JOURNEY DIAGRAM ── */
+  .journey-diagram {
+    background: var(--surface); border: 1.5px solid var(--border);
+    border-radius: var(--radius); padding: 1.5rem;
+    margin: 2rem 0; overflow-x: auto;
+  }
+  .journey-inner {
+    display: flex; flex-direction: column; gap: 8px; min-width: 450px;
+  }
+  .j-row {
+    display: flex; align-items: center; gap: 0;
+  }
+  .j-layer-label {
+    width: 100px; min-width: 100px; font-family: 'IBM Plex Mono', monospace;
+    font-size: 10px; font-weight: 600; text-transform: uppercase;
+    letter-spacing: 0.08em; text-align: right; padding-right: 14px;
+    flex-shrink: 0;
+  }
+  .j-bar {
+    flex: 1; height: 36px; border-radius: 4px;
+    display: flex; align-items: center; padding: 0 14px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 600;
+    letter-spacing: 0.03em; border: 1.5px solid;
+  }
+  .j-arrow-down {
+    display: flex; justify-content: center; padding-left: 100px;
+    color: var(--text-dim); font-size: 16px;
+  }
+  .j-app { background: #f5f6fa; border-color: #c0c4d0; color: #5a6080; }
+  .j-mvcc { background: #f4f0fb; border-color: #c4b0e8; color: var(--purple); }
+  .j-wal { background: #fdf5e6; border-color: #e8cca0; color: var(--amber); }
+  .j-mem { background: #edfaf3; border-color: #a8ddc5; color: var(--green); }
+  .j-sst { background: #eaf1fb; border-color: #b0c9ee; color: var(--blue); }
+  .j-disk { background: #f9f9fb; border-color: #c0c4d0; color: #8a90a8; }
+
+  /* ── DATA TABLE ── */
+  .pcb-table { width: 100%; border-collapse: collapse; margin: 1.5rem 0; font-size: 14px; }
+  .pcb-table th { text-align: left; font-family: 'IBM Plex Mono', monospace; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-dim); padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--border); }
+  .pcb-table td { padding: 0.6rem 0.75rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+  .pcb-table td:first-child { font-family: 'IBM Plex Mono', monospace; font-size: 12.5px; color: var(--green); white-space: nowrap; }
+  .pcb-table td:last-child  { color: var(--text-muted); font-size: 14px; }
+  .pcb-table tr:last-child td { border-bottom: none; }
+
+  /* ── CRASH SAFETY TIMELINE ── */
+  .crash-timeline {
+    margin: 2rem 0;
+  }
+  .ct-row {
+    display: flex; align-items: stretch; margin-bottom: 4px;
+  }
+  .ct-step {
+    flex: 1; padding: 8px 12px; border: 1.5px solid; border-radius: var(--radius);
+    font-family: 'IBM Plex Mono', monospace; text-align: center;
+    margin: 0 3px;
+  }
+  .ct-step-num { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.1em; display: block; margin-bottom: 2px; }
+  .ct-step-name { font-size: 11px; font-weight: 600; }
+  .ct-ok { background: #edfaf3; border-color: #a8ddc5; color: var(--green); }
+  .ct-safe { background: #eaf1fb; border-color: #b0c9ee; color: var(--blue); }
+  .ct-note { background: #fdf5e6; border-color: #e8cca0; color: var(--amber); }
+  .ct-caption {
+    display: flex; justify-content: space-between; padding: 4px 3px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px; color: var(--text-dim);
+  }
+
+  /* ── METASTORE DUAL SLOT ── */
+  .dual-slot {
+    display: flex; gap: 16px; margin: 2rem 0; justify-content: center; flex-wrap: wrap;
+  }
+  .slot-card {
+    flex: 1; min-width: 220px; max-width: 300px;
+    border: 1.5px solid var(--border); border-radius: var(--radius);
+    overflow: hidden;
+  }
+  .slot-header {
+    font-family: 'IBM Plex Mono', monospace; font-size: 12px; font-weight: 600;
+    padding: 8px 14px; border-bottom: 1px solid var(--border);
+    background: var(--surface); color: var(--text-muted);
+  }
+  .slot-body {
+    padding: 12px 14px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 11.5px;
+    color: var(--text-muted); line-height: 1.7;
+  }
+  .slot-active { border-color: #a8ddc5; }
+  .slot-active .slot-header { background: #edfaf3; color: var(--green); }
+  .slot-stale { border-color: var(--border); opacity: 0.65; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="header-inner">
+    <div class="logo">core<span>_</span>dumped</div>
+    <div class="tag">databases</div>
+    <div class="tag">storage engine</div>
+  </div>
+</header>
+
+<div class="container">
+
+  <div class="hero">
+    <div class="hero-meta">
+      <span class="dot"></span>
+      <span>April 2026</span>
+      <span>&middot;</span>
+      <span>~18 min read</span>
+      <span>&middot;</span>
+      <span>DucklingDB Engine Walkthrough</span>
+    </div>
+    <h1>How Your Data Becomes <span class="accent">Bytes on Disk</span></h1>
+    <p class="subtitle">A visual walkthrough of DucklingDB's storage engine &mdash; from the moment you call <code>Put("user:42", "alice")</code> to the bits that survive a power failure.</p>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════════ -->
+  <!-- SECTION 1: HOOK -->
+  <!-- ═══════════════════════════════════════════════════════════ -->
+
+  <p>When you write a row to a database, something absurdly complicated happens. The data doesn't just "go to disk." It's serialized into a binary format with a checksum, appended to a sequential log, inserted into a probabilistic data structure in memory, eventually flushed into a sorted immutable file, and periodically merged with other files in a multi-level hierarchy &mdash; all while guaranteeing that a power failure at any point won't lose your data or corrupt the database.</p>
+
+  <p>That sentence describes an <strong>LSM Tree storage engine</strong>. It's what powers LevelDB, RocksDB, CockroachDB, Cassandra, and now DucklingDB. And once you see each piece individually, the whole machine clicks into place.</p>
+
+  <div class="callout">
+    <div class="callout-label">Core idea</div>
+    <p>An LSM engine splits the world into two halves: <strong>writes go to memory first</strong> (fast, but volatile), then gradually <strong>migrate to sorted files on disk</strong> (slow to write, fast to read, durable). A write-ahead log bridges the gap &mdash; it makes memory writes durable before they reach disk files.</p>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════════ -->
+  <!-- SECTION 2: ARCHITECTURE OVERVIEW -->
+  <!-- ═══════════════════════════════════════════════════════════ -->
+
+  <h2>The Architecture at a Glance</h2>
+
+  <p>DucklingDB's M1 milestone builds the bottom two layers of a full distributed SQL database. Everything above them &mdash; transactions, Raft consensus, SQL parsing &mdash; programs against the interfaces defined here.</p>
+
+  <div class="arch-diagram">
+    <div class="arch-inner">
+      <div class="arch-layer layer-future" style="border-radius: var(--radius) var(--radius) 0 0;">
+        <span class="arch-label">future</span>
+        <span class="arch-name">SQL Layer &middot; Raft &middot; Distributed KV</span>
+      </div>
+      <div class="arch-layer layer-mvcc">
+        <span class="arch-label">layer 2 &mdash; versioning</span>
+        <span class="arch-name">MVCC + HLC Timestamps</span>
+      </div>
+      <div class="arch-layer layer-lsm" style="border-radius: 0 0 var(--radius) var(--radius);">
+        <span class="arch-label">layer 1 &mdash; storage</span>
+        <span class="arch-name">LSM Tree Engine (WAL + MemTable + SSTables)</span>
+      </div>
+    </div>
+    <div class="arch-caption">DucklingDB M1 &mdash; the two layers this post walks through</div>
+  </div>
+
+  <p>The MVCC layer thinks in <em>keys and timestamps</em>: "store version 42 of this key at time T." The LSM engine below it thinks in <em>sorted byte slices</em>: "put these bytes, get those bytes, iterate in order." The engine doesn't know about transactions or versions &mdash; it just stores and retrieves data in lexicographic order.</p>
+
+  <p>Between the two layers sits a contract &mdash; the <code>storage.Engine</code> interface:</p>
+
+  <div class="iface-box">
+    <div class="iface-title">storage.Engine</div>
+    <div class="iface-row"><span class="iface-method">Put(key, value)</span><span class="iface-desc">store a key-value pair (overwrite if exists)</span></div>
+    <div class="iface-row"><span class="iface-method">Get(key) &rarr; value</span><span class="iface-desc">point lookup; returns ErrKeyNotFound if missing</span></div>
+    <div class="iface-row"><span class="iface-method">Delete(key)</span><span class="iface-desc">remove a key (writes a tombstone internally)</span></div>
+    <div class="iface-row"><span class="iface-method">NewIterator() &rarr; iter</span><span class="iface-desc">ordered scan over all key-value pairs</span></div>
+    <div class="iface-row"><span class="iface-method">NewBatch() &rarr; batch</span><span class="iface-desc">group writes into a single atomic operation</span></div>
+    <div class="iface-row"><span class="iface-method">Close()</span><span class="iface-desc">flush, release resources</span></div>
+  </div>
+
+  <p>Any struct that implements these six methods can be plugged in. DucklingDB has two: <code>BasicKV</code> (WAL + MemTable only, no disk files) and the full <code>LSMEngine</code>. The MVCC layer doesn't care which one it's talking to.</p>
+
+  <!-- ═══════════════════════════════════════════════════════════ -->
+  <!-- SECTION 3: THE WRITE PATH -->
+  <!-- ═══════════════════════════════════════════════════════════ -->
+
+  <h2>The Write Path: WAL &rarr; MemTable &rarr; SSTable</h2>
+
+  <p>Every write in an LSM engine follows the same three-step journey. First, it's encoded and fsynced to the Write-Ahead Log for durability. Then it's inserted into the in-memory MemTable for fast reads. When the MemTable gets too big, it's frozen and flushed to a sorted file on disk called an SSTable.</p>
+
+  <div class="flow-diagram">
+    <div class="flow-inner">
+      <div class="flow-step" style="background:#fff; border-color:var(--border);">
+        <span class="flow-step-label" style="color:var(--text-dim);">client</span>
+        <span class="flow-step-name" style="color:var(--text);">Put(k, v)</span>
+      </div>
+      <div class="flow-arrow">&rarr;</div>
+      <div class="flow-step step-wal">
+        <span class="flow-step-label">step 1</span>
+        <span class="flow-step-name">WAL<br><span style="font-size:10px;font-weight:400;">encode + fsync</span></span>
+      </div>
+      <div class="flow-arrow">&rarr;</div>
+      <div class="flow-step step-mem">
+        <span class="flow-step-label">step 2</span>
+        <span class="flow-step-name">MemTable<br><span style="font-size:10px;font-weight:400;">skip list insert</span></span>
+      </div>
+      <div class="flow-arrow">&rarr;</div>
+      <div class="flow-step step-sst">
+        <span class="flow-step-label">if &ge; 4 MiB</span>
+        <span class="flow-step-name">Flush<br><span style="font-size:10px;font-weight:400;">freeze &rarr; SSTable</span></span>
+      </div>
+      <div class="flow-arrow">&rarr;</div>
+      <div class="flow-step step-disk">
+        <span class="flow-step-label">disk</span>
+        <span class="flow-step-name">sst-000.sst</span>
+      </div>
+    </div>
+  </div>
+
+  <h3>Step 1: The Write-Ahead Log</h3>
+
+  <p>Before the MemTable sees a single byte, the write is encoded into a binary entry and fsynced to the WAL file. This is the durability guarantee: if the process crashes after the fsync returns, the entry can be replayed on recovery. The entry format packs a CRC32 checksum, key/value lengths, the operation type, and the payload into a tight binary frame:</p>
+
+  <pre><code><span class="lang-badge">BINARY FORMAT</span><span class="cm">// WAL Entry wire format (entry.go)</span>
+
+<span class="typ">┌──────────┬──────────┬──────────┬──────┬──────────┬──────────┐</span>
+<span class="typ">│</span> Checksum <span class="typ">│</span> Key Len  <span class="typ">│</span> Val Len  <span class="typ">│</span> Op   <span class="typ">│</span>   Key    <span class="typ">│</span>  Value   <span class="typ">│</span>
+<span class="typ">│</span> <span class="num">4 bytes</span>  <span class="typ">│</span> <span class="num">4 bytes</span>  <span class="typ">│</span> <span class="num">4 bytes</span>  <span class="typ">│</span> <span class="num">1 B</span>  <span class="typ">│</span> <span class="num">keyLen</span>  <span class="typ"> │</span> <span class="num">valLen</span>  <span class="typ"> │</span>
+<span class="typ">│</span> CRC32    <span class="typ">│</span> uint32   <span class="typ">│</span> uint32   <span class="typ">│</span>      <span class="typ">│</span>          <span class="typ">│</span>          <span class="typ">│</span>
+<span class="typ">└──────────┴──────────┴──────────┴──────┴──────────┴──────────┘</span>
+ <span class="cm">◄ stored ►◄──────── checksum covers everything here ────────►</span></code></pre>
+
+  <p>On recovery, the WAL reader decodes entries one by one. If the last entry has a bad checksum (partial write from a crash), replay stops there &mdash; all previous entries are valid. This gives you <strong>prefix-consistent recovery</strong>: you never lose data that was successfully fsynced.</p>
+
+  <h3>Step 2: The MemTable (Skip List)</h3>
+
+  <p>The MemTable is a <strong>skip list</strong> &mdash; a probabilistic data structure that provides O(log n) insert, lookup, and ordered iteration. Each node is randomly promoted to multiple levels, creating "express lanes" that let searches skip over large portions of the data:</p>
+
+  <div class="skiplist-diagram">
+    <div class="sl-grid">
+      <!-- Level 3: HEAD ─────────────────────► D ──────► nil -->
+      <!-- cols:    lvl  HEAD  →₁   A    →₂  B    →₃  C    →₄   D    →₅   E    →₆  nil -->
+      <div class="sl-lvl">Level 3:</div>
+      <div class="sl-head">HEAD</div>
+      <div class="sl-pass"></div>
+      <div class="sl-pass"></div>
+      <div class="sl-pass"></div>
+      <div class="sl-pass"></div>
+      <div class="sl-pass"></div>
+      <div class="sl-pass"></div>
+      <div class="sl-arrow"></div>
+      <div class="sl-node">D</div>
+      <div class="sl-arrow"></div>
+      <div class="sl-pass"></div>
+      <div class="sl-arrow"></div>
+      <div class="sl-nil">nil</div>
+
+      <!-- Level 2: HEAD ─────► B ──────────► D ──────► nil -->
+      <div class="sl-lvl">Level 2:</div>
+      <div class="sl-head">HEAD</div>
+      <div class="sl-arrow"></div>
+      <div class="sl-pass"></div>
+      <div class="sl-arrow"></div>
+      <div class="sl-node">B</div>
+      <div class="sl-arrow"></div>
+      <div class="sl-pass"></div>
+      <div class="sl-arrow"></div>
+      <div class="sl-node">D</div>
+      <div class="sl-arrow"></div>
+      <div class="sl-pass"></div>
+      <div class="sl-arrow"></div>
+      <div class="sl-nil">nil</div>
+
+      <!-- Level 1: HEAD → A → B → C → D → E → nil -->
+      <div class="sl-lvl">Level 1:</div>
+      <div class="sl-head">HEAD</div>
+      <div class="sl-arrow"></div>
+      <div class="sl-node">A</div>
+      <div class="sl-arrow"></div>
+      <div class="sl-node">B</div>
+      <div class="sl-arrow"></div>
+      <div class="sl-node">C</div>
+      <div class="sl-arrow"></div>
+      <div class="sl-node">D</div>
+      <div class="sl-arrow"></div>
+      <div class="sl-node">E</div>
+      <div class="sl-arrow"></div>
+      <div class="sl-nil">nil</div>
+
+      <!-- Level 0: HEAD ↔ A ↔ B ↔ C ↔ D ↔ E ↔ nil -->
+      <div class="sl-lvl">Level 0:</div>
+      <div class="sl-head">HEAD</div>
+      <div class="sl-arrow-bi"><span class="sl-bi-left"></span></div>
+      <div class="sl-node">A</div>
+      <div class="sl-arrow-bi"><span class="sl-bi-left"></span></div>
+      <div class="sl-node">B</div>
+      <div class="sl-arrow-bi"><span class="sl-bi-left"></span></div>
+      <div class="sl-node">C</div>
+      <div class="sl-arrow-bi"><span class="sl-bi-left"></span></div>
+      <div class="sl-node">D</div>
+      <div class="sl-arrow-bi"><span class="sl-bi-left"></span></div>
+      <div class="sl-node">E</div>
+      <div class="sl-arrow-bi"><span class="sl-bi-left"></span></div>
+      <div class="sl-nil">nil</div>
+    </div>
+    <div class="sl-label">MemTable skip list &mdash; level 0 is doubly-linked for Prev() support</div>
+  </div>
+
+  <p>The search algorithm (<code>findPath</code>) starts at the top level and drops down whenever it would overshoot. At each level it records the predecessor node in an <code>update</code> array &mdash; this is the "path" that tells insert where to wire in a new node. The beauty: level 0's forward and backward pointers form a plain sorted doubly-linked list, so iteration is just pointer chasing.</p>
+
+  <p>When the MemTable's size reaches <code>4 MiB</code>, it's <strong>frozen</strong> &mdash; a one-way gate (<code>m.frozen = true</code>) that panics on any further mutation. The engine creates a fresh MemTable for new writes and hands the frozen one to the Compactor for flushing.</p>
+
+  <div class="callout warn">
+    <div class="callout-label">Gotcha</div>
+    <p>Freeze is critical for correctness: the Compactor iterates the MemTable to build an SSTable while new writes land in the replacement MemTable. Without the freeze invariant, the flush could see a partially-updated snapshot.</p>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════════ -->
+  <!-- SECTION 4: SSTABLES -->
+  <!-- ═══════════════════════════════════════════════════════════ -->
+
+  <h2>SSTables: The Sorted Files on Disk</h2>
+
+  <p>An SSTable (Sorted String Table) is an immutable, sorted file. Once written, it's never modified &mdash; only read, merged, or deleted. This immutability is what makes the whole system tractable: you never need file-level locks, and crash recovery is simpler because a half-written SSTable can just be discarded.</p>
+
+  <div class="file-layout">
+    <div class="file-section fs-data" style="border-radius: var(--radius) var(--radius) 0 0;">
+      <span class="file-section-label">Data Records</span>
+      <span class="file-section-desc">[klen:4][vlen:4][tombstone:1][key][value] &mdash; repeated, sorted by key</span>
+    </div>
+    <div class="file-section fs-index">
+      <span class="file-section-label">Offset Index</span>
+      <span class="file-section-desc">int64 file offsets &mdash; one per record &mdash; enables binary search</span>
+    </div>
+    <div class="file-section fs-bloom">
+      <span class="file-section-label">Bloom Filter</span>
+      <span class="file-section-desc">[numBits:4][numHashes:4][bit_array] &mdash; 1% false positive rate</span>
+    </div>
+    <div class="file-section fs-footer" style="border-radius: 0 0 var(--radius) var(--radius);">
+      <span class="file-section-label">Footer (32 bytes)</span>
+      <span class="file-section-desc">record_count:8 &middot; index_offset:8 &middot; bloom_offset:8 &middot; bloom_size:8</span>
+    </div>
+    <div class="file-caption">SSTable file layout &mdash; reading always starts from the footer</div>
+  </div>
+
+  <p>Opening an SSTable reads the footer (last 32 bytes), then loads the offset index and bloom filter into memory. The actual data records stay on disk. A point lookup first asks the bloom filter &mdash; "could this key exist here?" If the answer is definitely no, the entire file is skipped. Otherwise, a binary search over the offset index narrows down to the exact record with O(log n) disk reads.</p>
+
+  <pre><code><span class="lang-badge">GO</span><span class="cm">// Point lookup: bloom filter shortcut + binary search</span>
+<span class="kw">func</span> (r *<span class="typ">SSTableReader</span>) <span class="fn">Get</span>(key []<span class="typ">byte</span>) ([]<span class="typ">byte</span>, <span class="typ">bool</span>, <span class="typ">bool</span>, <span class="typ">error</span>) {
+    <span class="cm">// Fast path: bloom says "definitely not here"</span>
+    <span class="kw">if</span> r.bloom != <span class="num">nil</span> && !r.bloom.<span class="fn">MayContain</span>(key) {
+        <span class="kw">return</span> <span class="num">nil</span>, <span class="num">false</span>, <span class="num">false</span>, <span class="num">nil</span>
+    }
+
+    <span class="cm">// Slow path: binary search over offset index</span>
+    left, right := <span class="num">0</span>, <span class="fn">len</span>(r.offsets)-<span class="num">1</span>
+    <span class="kw">for</span> left <= right {
+        mid := left + (right-left)/<span class="num">2</span>
+        record := r.<span class="fn">readRecordAt</span>(r.offsets[mid])
+        cmp := <span class="fn">bytes.Compare</span>(record.key, key)
+        <span class="kw">if</span> cmp == <span class="num">0</span> { <span class="kw">return</span> record.value, <span class="num">true</span>, record.tombstone, <span class="num">nil</span> }
+        <span class="kw">if</span> cmp < <span class="num">0</span> { left = mid + <span class="num">1</span> } <span class="kw">else</span> { right = mid - <span class="num">1</span> }
+    }
+    <span class="kw">return</span> <span class="num">nil</span>, <span class="num">false</span>, <span class="num">false</span>, <span class="num">nil</span>
+}</code></pre>
+
+  <div class="callout tip">
+    <div class="callout-label">Fun detail</div>
+    <p>The bloom filter uses the Kirsch-Mitzenmacher trick: two FNV-64a hashes with different byte prefixes, combined as <code>hash_i = (a + b*i) % numBits</code>, to simulate k independent hash functions from just two. At 1% false positive rate, roughly 7 hashes and 10 bits per key are optimal.</p>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════════ -->
+  <!-- SECTION 5: THE READ PATH -->
+  <!-- ═══════════════════════════════════════════════════════════ -->
+
+  <h2>The Read Path: Freshest Source Wins</h2>
+
+  <p>An LSM read is a priority-ordered search across multiple sources. The engine checks the freshest source first and stops at the first match. If it finds a tombstone (deletion marker), it immediately returns "not found" &mdash; the tombstone shadows any older live value in deeper levels.</p>
+
+  <div class="read-path">
+    <div class="rp-step rp-1">
+      <div class="rp-num">1</div>
+      <div class="rp-body">
+        <div class="rp-body-name">Active MemTable</div>
+        <div class="rp-body-desc">Always the freshest &mdash; skip list lookup, O(log n)</div>
+      </div>
+    </div>
+    <div class="rp-step rp-2">
+      <div class="rp-num">2</div>
+      <div class="rp-body">
+        <div class="rp-body-name">L0 SSTables (newest &rarr; oldest)</div>
+        <div class="rp-body-desc">May overlap &mdash; must check every L0 file. Bloom filter + binary search each.</div>
+      </div>
+    </div>
+    <div class="rp-step rp-3">
+      <div class="rp-num">3</div>
+      <div class="rp-body">
+        <div class="rp-body-name">L1, L2, L3, &hellip;</div>
+        <div class="rp-body-desc">Non-overlapping within each level. Deeper = older, larger files.</div>
+      </div>
+    </div>
+    <div class="rp-step rp-4">
+      <div class="rp-num">4</div>
+      <div class="rp-body">
+        <div class="rp-body-name">Exhausted all sources</div>
+        <div class="rp-body-desc">Key doesn't exist &rarr; return ErrKeyNotFound</div>
+      </div>
+    </div>
+  </div>
+
+  <p>The <strong>MergeIterator</strong> unifies all these sources into one sorted stream for range scans. It holds N child iterators and always yields the key from the lowest-index iterator when there's a tie &mdash; guaranteeing the newest source wins. A <strong>DeletedFilterIterator</strong> wraps the merge iterator for user-facing reads, silently skipping tombstones.</p>
+
+  <!-- ═══════════════════════════════════════════════════════════ -->
+  <!-- SECTION 6: COMPACTION -->
+  <!-- ═══════════════════════════════════════════════════════════ -->
+
+  <h2>Compaction: Keeping the LSM Healthy</h2>
+
+  <p>Without compaction, L0 grows unbounded and reads degrade &mdash; you'd have to check every L0 file for every lookup. The Compactor merges SSTables from one level into the next, producing a single sorted output and cleaning up the originals.</p>
+
+  <div class="compact-viz">
+    <div class="compact-panel">
+      <div class="compact-panel-header before">Before (L0 = 4 files, threshold hit)</div>
+      <div class="compact-level">
+        <span class="cl-label">L0</span>
+        <div class="cl-files">
+          <span class="cl-file cl-file-l0">sst-003</span>
+          <span class="cl-file cl-file-l0">sst-002</span>
+          <span class="cl-file cl-file-l0">sst-001</span>
+          <span class="cl-file cl-file-l0">sst-000</span>
+        </div>
+      </div>
+      <div class="compact-level">
+        <span class="cl-label">L1</span>
+        <div class="cl-files">
+          <span class="cl-file cl-file-l1">sst-existing</span>
+        </div>
+      </div>
+    </div>
+    <div class="compact-panel">
+      <div class="compact-panel-header after">After (merged into L1)</div>
+      <div class="compact-level">
+        <span class="cl-label">L0</span>
+        <span class="cl-empty">(empty)</span>
+      </div>
+      <div class="compact-level">
+        <span class="cl-label">L1</span>
+        <div class="cl-files">
+          <span class="cl-file cl-file-new">sst-004</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <p>Thresholds grow geometrically: <code>L0 = 4 files</code>, <code>L1 = 40</code>, <code>L2 = 400</code>, and so on (growth factor 10x). When compacting to the <strong>bottom level</strong> (no data below), the Compactor strips tombstones &mdash; they no longer need to shadow anything. At non-bottom levels, tombstones are preserved because older data in deeper levels still needs to be suppressed.</p>
+
+  <div class="callout">
+    <div class="callout-label">Core idea</div>
+    <p>Compaction is the LSM engine's way of trading write amplification for read performance. Every byte written eventually gets rewritten multiple times as it moves through levels &mdash; but reads get progressively faster because each level has fewer, larger, non-overlapping files.</p>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════════ -->
+  <!-- SECTION 7: CRASH SAFETY -->
+  <!-- ═══════════════════════════════════════════════════════════ -->
+
+  <h2>Crash Safety: The MetaStore and Flush Protocol</h2>
+
+  <p>The flush sequence is carefully ordered so a crash at any step leaves the engine in a recoverable state. The MetaStore uses a dual-slot design &mdash; two files that alternate as the active slot, each with a CRC32 checksum:</p>
+
+  <div class="dual-slot">
+    <div class="slot-card slot-stale">
+      <div class="slot-header">meta0 &mdash; version 5</div>
+      <div class="slot-body">
+        {"version":5, "levels":[<br>
+        &nbsp;&nbsp;["sst-003","sst-002"],<br>
+        &nbsp;&nbsp;["sst-001"]<br>
+        ]}<br>
+        <span style="color:var(--amber);">[CRC32 4 bytes]</span>
+      </div>
+    </div>
+    <div class="slot-card slot-active">
+      <div class="slot-header">meta1 &mdash; version 6 &check;</div>
+      <div class="slot-body">
+        {"version":6, "levels":[<br>
+        &nbsp;&nbsp;["sst-004"],<br>
+        &nbsp;&nbsp;["sst-001"]<br>
+        ]}<br>
+        <span style="color:var(--green);">[CRC32 4 bytes]</span>
+      </div>
+    </div>
+  </div>
+
+  <p>On <strong>Save</strong>: always overwrite the slot with the lower version. The other slot keeps the last known-good state. On <strong>Load</strong>: read both slots, verify CRCs, return the higher-versioned valid one. A crash mid-write corrupts at most one slot; the other survives.</p>
+
+  <p>The flush protocol sequences operations so that data is always durably on disk before the WAL that produced it is cleared:</p>
+
+  <div class="crash-timeline">
+    <div class="ct-row">
+      <div class="ct-step ct-ok">
+        <span class="ct-step-num">Step 1</span>
+        <span class="ct-step-name">Write SSTable + update metadata</span>
+      </div>
+      <div class="ct-step ct-safe">
+        <span class="ct-step-num">Step 2</span>
+        <span class="ct-step-name">New MemTable + truncate WAL</span>
+      </div>
+      <div class="ct-step ct-note">
+        <span class="ct-step-num">Step 3</span>
+        <span class="ct-step-name">Reload levels + maybe compact</span>
+      </div>
+    </div>
+    <div class="ct-caption">
+      <span>&larr; crash here: WAL replays, data rewritten (safe)</span>
+      <span>crash here: SSTable exists, WAL may have stale data (safe) &rarr;</span>
+    </div>
+  </div>
+
+  <div class="callout warn">
+    <div class="callout-label">Gotcha</div>
+    <p>Even the WAL's <code>OpenWAL()</code> fsyncs the parent directory &mdash; not just the file contents. Without this, the operating system could lose the directory entry for the WAL file on crash, even though the file's data was synced.</p>
+  </div>
+
+  <div class="section-divider">entering the MVCC layer</div>
+
+  <!-- ═══════════════════════════════════════════════════════════ -->
+  <!-- SECTION 8: MVCC KEY ENCODING -->
+  <!-- ═══════════════════════════════════════════════════════════ -->
+
+  <h2>MVCC Key Encoding: The Sorting Trick</h2>
+
+  <p>The MVCC layer doesn't get its own storage &mdash; it encodes versioned keys into the same LSM engine. The encoding scheme is arguably the cleverest part of the whole system: it arranges bytes so that the engine's natural lexicographic ordering produces exactly the sort order MVCC needs.</p>
+
+  <div class="key-encoding">
+    <div class="ke-row">
+      <div class="ke-label">Metadata</div>
+      <div class="ke-segments">
+        <div class="ke-seg ke-seg-key">raw_key</div>
+        <div class="ke-seg ke-seg-sep">0x00</div>
+        <div class="ke-seg ke-seg-none">no timestamp</div>
+      </div>
+    </div>
+    <div class="ke-order-arrow">&darr; sorts before (shorter suffix)</div>
+    <div class="ke-row">
+      <div class="ke-label">T = 100</div>
+      <div class="ke-segments">
+        <div class="ke-seg ke-seg-key">raw_key</div>
+        <div class="ke-seg ke-seg-sep">0x00</div>
+        <div class="ke-seg ke-seg-ts">~100 (descending, 12 bytes)</div>
+      </div>
+    </div>
+    <div class="ke-order-arrow">&darr; newer versions sort first (descending = XOR 0xFF)</div>
+    <div class="ke-row">
+      <div class="ke-label">T = 50</div>
+      <div class="ke-segments">
+        <div class="ke-seg ke-seg-key">raw_key</div>
+        <div class="ke-seg ke-seg-sep">0x00</div>
+        <div class="ke-seg ke-seg-ts">~50 (descending, 12 bytes)</div>
+      </div>
+    </div>
+  </div>
+
+  <p>The <strong>descending timestamp encoding</strong> (bit-complement via XOR 0xFF) is the key insight. Larger timestamps become smaller byte sequences, so newer versions sort before older versions. This means <code>Seek(Encode(key, T=75))</code> naturally lands on the version at T=50 (newest version &le; 75) &mdash; exactly what MVCC reads need, with zero extra logic.</p>
+
+  <p>The <code>0x00</code> separator between key and timestamp lets <code>Decode</code> distinguish metadata entries (just <code>&lt;key&gt;0x00</code>) from versioned entries (<code>&lt;key&gt;0x00&lt;12 bytes&gt;</code>). Metadata always sorts first because "no suffix" is less than any 12-byte suffix.</p>
+
+  <!-- ═══════════════════════════════════════════════════════════ -->
+  <!-- SECTION 9: MVCC READ/WRITE -->
+  <!-- ═══════════════════════════════════════════════════════════ -->
+
+  <h2>MVCC Reads and Writes</h2>
+
+  <p>Every raw key has a <strong>metadata entry</strong> at <code>EncodeMeta(key)</code> &mdash; the gatekeeper. It tells you the newest version's timestamp, whether a write intent exists, and which transaction owns it. MVCC values use a 1-byte tag prefix: <code>0x01</code> = live, <code>0x00</code> = tombstone. The LSM engine doesn't know about MVCC &mdash; it just stores bytes.</p>
+
+  <h3>MVCCGet &mdash; Finding the right version</h3>
+
+  <div class="mvcc-flow">
+    <div class="mf-step">
+      <div class="mf-num">1</div>
+      <div class="mf-content">
+        <div class="mf-title">Read metadata</div>
+        <div class="mf-desc">Fetch <code>EncodeMeta(key)</code> from the engine. If it doesn't exist, the key has never been written.</div>
+        <div class="mf-branch mf-branch-err">not found &rarr; ErrKeyNotFound</div>
+      </div>
+    </div>
+    <div class="mf-step">
+      <div class="mf-num">2</div>
+      <div class="mf-content">
+        <div class="mf-title">Check for write intents</div>
+        <div class="mf-desc">If another transaction has an uncommitted intent with timestamp &le; our read timestamp, we're blocked.</div>
+        <div class="mf-branch mf-branch-block">foreign intent visible &rarr; ErrWriteIntent</div>
+      </div>
+    </div>
+    <div class="mf-step">
+      <div class="mf-num">3</div>
+      <div class="mf-content">
+        <div class="mf-title">Seek to the right version</div>
+        <div class="mf-desc">Call <code>Seek(Encode(key, T))</code>. The descending timestamp encoding puts us on the newest version &le; T. Verify it's still our key, then check if it's a tombstone.</div>
+        <div class="mf-branch mf-branch-ok">live value &rarr; return it</div>
+        <div class="mf-branch mf-branch-err" style="margin-left:6px;">tombstone &rarr; ErrKeyNotFound</div>
+      </div>
+    </div>
+  </div>
+
+  <h3>MVCCPut &mdash; Writing a new version</h3>
+
+  <p>A write creates two entries in the LSM engine: the versioned value at <code>Encode(key, T)</code> and an updated metadata entry at <code>EncodeMeta(key)</code>. If a transaction ID is provided, the metadata records it as an <strong>intent</strong> &mdash; a claim that this key is being modified by an uncommitted transaction.</p>
+
+  <pre><code><span class="lang-badge">GO</span><span class="cm">// Simplified MVCCPut flow</span>
+<span class="kw">func</span> <span class="fn">MVCCPut</span>(engine, key, timestamp, value, txn) {
+    meta := <span class="fn">readMetadata</span>(engine, key)         <span class="cm">// may not exist</span>
+
+    <span class="kw">if</span> meta.<span class="fn">HasIntent</span>() && !isOwnIntent(txn) {
+        <span class="kw">return</span> <span class="str">ErrWriteIntent</span>                  <span class="cm">// conflict!</span>
+    }
+
+    <span class="cm">// Write versioned entry: [0x01] + value</span>
+    engine.<span class="fn">Put</span>(<span class="fn">Encode</span>(key, timestamp), <span class="fn">encodeMVCCValue</span>(value))
+
+    <span class="cm">// Update metadata with new timestamp + intent info</span>
+    meta.Timestamp = timestamp
+    meta.Txn = txn                              <span class="cm">// nil if non-transactional</span>
+    engine.<span class="fn">Put</span>(<span class="fn">EncodeMeta</span>(key), meta.<span class="fn">Encode</span>())
+}</code></pre>
+
+  <!-- ═══════════════════════════════════════════════════════════ -->
+  <!-- SECTION 10: INTENTS & GC -->
+  <!-- ═══════════════════════════════════════════════════════════ -->
+
+  <h2>Intents, Resolution, and Garbage Collection</h2>
+
+  <p><strong>Write intents</strong> are how uncommitted transactions stake their claim. When transaction T1 writes a key, it sets <code>meta.Txn = T1</code>. Other transactions that try to read or write this key see the intent and get <code>ErrWriteIntent</code>.</p>
+
+  <p>When T1 finishes, the intent is <strong>resolved</strong>. On commit, the intent becomes a permanent version (and if the commit timestamp was pushed, the version is rewritten at the new timestamp). On abort, the intent's version is deleted and metadata reverts to the previous committed version &mdash; or is deleted entirely if no prior version exists.</p>
+
+  <p><strong>Garbage collection</strong> removes old MVCC versions that no transaction will ever need again. The rules are straightforward:</p>
+
+  <table class="pcb-table">
+    <thead><tr><th>Rule</th><th>Action</th></tr></thead>
+    <tbody>
+      <tr><td>version &gt; gcThreshold</td><td>Keep &mdash; still potentially needed</td></tr>
+      <tr><td>newest version (any age)</td><td>Keep &mdash; it's the current state</td></tr>
+      <tr><td>older version &le; gcThreshold</td><td>Drop &mdash; superseded and expired</td></tr>
+      <tr><td>newest is tombstone &le; threshold</td><td>Drop everything &mdash; key is fully dead</td></tr>
+    </tbody>
+  </table>
+
+  <div class="section-divider">the complete picture</div>
+
+  <!-- ═══════════════════════════════════════════════════════════ -->
+  <!-- SECTION 11: FULL JOURNEY -->
+  <!-- ═══════════════════════════════════════════════════════════ -->
+
+  <h2>The Full Journey: One Write Through All Layers</h2>
+
+  <p>Let's trace a single MVCC write from the application all the way to the disk. This is the complete picture &mdash; every layer the data passes through:</p>
+
+  <div class="journey-diagram">
+    <div class="journey-inner">
+      <div class="j-row">
+        <div class="j-layer-label" style="color:var(--text-muted);">application</div>
+        <div class="j-bar j-app">MVCCPut(engine, "user:42", T=100, "alice", txnID=T1)</div>
+      </div>
+      <div class="j-arrow-down">&darr;</div>
+      <div class="j-row">
+        <div class="j-layer-label" style="color:var(--purple);">mvcc</div>
+        <div class="j-bar j-mvcc">check metadata &rarr; check intents &rarr; encode versioned key &rarr; engine.Put() &times;2</div>
+      </div>
+      <div class="j-arrow-down">&darr;</div>
+      <div class="j-row">
+        <div class="j-layer-label" style="color:var(--amber);">wal</div>
+        <div class="j-bar j-wal">Entry.Encode() &rarr; CRC32 + header + payload &rarr; file.Write() &rarr; fsync</div>
+      </div>
+      <div class="j-arrow-down">&darr;</div>
+      <div class="j-row">
+        <div class="j-layer-label" style="color:var(--green);">memtable</div>
+        <div class="j-bar j-mem">skip list findPath() &rarr; insertNode() or update in-place</div>
+      </div>
+      <div class="j-arrow-down">&darr; <span style="font-size:10px; font-family:'IBM Plex Mono',monospace; color:var(--text-dim);">if size &ge; 4 MiB</span></div>
+      <div class="j-row">
+        <div class="j-layer-label" style="color:var(--blue);">sstable</div>
+        <div class="j-bar j-sst">freeze MemTable &rarr; iterate &rarr; write SSTable &rarr; update MetaStore &rarr; truncate WAL</div>
+      </div>
+      <div class="j-arrow-down">&darr;</div>
+      <div class="j-row">
+        <div class="j-layer-label" style="color:#8a90a8;">disk</div>
+        <div class="j-bar j-disk">sst-000.sst &middot; meta0 &middot; meta1 &middot; wal</div>
+      </div>
+    </div>
+  </div>
+
+  <h2>The Mental Model You Should Walk Away With</h2>
+
+  <p>DucklingDB's engine is two layers with a clean contract between them. The <strong>LSM engine</strong> is a write-optimized sorted KV store: writes land in a WAL and MemTable (fast, durable), then gradually move to sorted immutable SSTables on disk (compact, searchable). Reads check sources from newest to oldest and stop at the first match. Compaction merges files to keep read performance healthy.</p>
+
+  <p>The <strong>MVCC layer</strong> encodes versioned keys into the LSM engine's byte space using a descending-timestamp trick that makes the engine's natural sort order do exactly the right thing. Metadata entries act as per-key indexes. Write intents enable transactional isolation. Garbage collection reclaims old versions when no transaction needs them.</p>
+
+  <p>The crash safety story runs through every layer: CRC32 on WAL entries, dual-slot metadata with checksums, careful ordering of flush operations, and the immutability of SSTables. At no point can a crash leave the database in an inconsistent state.</p>
+
+  <div class="callout info">
+    <div class="callout-label">References</div>
+    <p><em>Designing Data-Intensive Applications</em> &mdash; Martin Kleppmann, Chapter 3 (Storage and Retrieval, LSM Trees). <em>Database Internals</em> &mdash; Alex Petrov, B-Tree and LSM storage chapters. CockroachDB's <a href="https://www.cockroachlabs.com/docs/stable/architecture/storage-layer">Storage Layer docs</a> for the MVCC key encoding design.</p>
+  </div>
+
+  <p><strong>Next up:</strong> Now that data is on disk and versioned, how do we build ACID transactions on top? That's M2 &mdash; Serializable Snapshot Isolation, where two transactions can't both think they've won.</p>
+
+</div>
+
+<footer>
+  <div class="footer-inner">
+    <div>core_dumped &middot; ducklingdb engine series</div>
+    <div>written with <span>&hearts;</span> and too many context switches</div>
+  </div>
+</footer>
+
+</body>
+</html>

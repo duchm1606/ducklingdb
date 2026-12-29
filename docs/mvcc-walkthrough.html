@@ -1,0 +1,755 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MVCC Walkthrough — Saving key "a" = "100"</title>
+<style>
+  :root {
+    --bg: #0a0e17;
+    --surface: #111827;
+    --surface2: #1a2234;
+    --border: #2a3650;
+    --text: #e2e8f0;
+    --text-dim: #8892a8;
+    --accent: #60a5fa;
+    --green: #34d399;
+    --yellow: #fbbf24;
+    --orange: #fb923c;
+    --red: #f87171;
+    --purple: #a78bfa;
+    --pink: #f472b6;
+    --cyan: #22d3ee;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    line-height: 1.6;
+    padding: 2rem;
+    min-height: 100vh;
+  }
+
+  .container { max-width: 1100px; margin: 0 auto; }
+
+  h1 {
+    font-size: 1.8rem;
+    font-weight: 700;
+    margin-bottom: 0.3rem;
+    background: linear-gradient(135deg, var(--accent), var(--cyan));
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+
+  .subtitle {
+    color: var(--text-dim);
+    font-size: 0.95rem;
+    margin-bottom: 2rem;
+    font-family: 'JetBrains Mono', 'Fira Code', monospace;
+  }
+
+  /* Scenario selector */
+  .scenario-bar {
+    display: flex;
+    gap: 0.5rem;
+    margin-bottom: 2rem;
+    flex-wrap: wrap;
+  }
+  .scenario-btn {
+    padding: 0.5rem 1.1rem;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-dim);
+    font-size: 0.85rem;
+    cursor: pointer;
+    transition: all 0.2s;
+    font-family: 'JetBrains Mono', 'Fira Code', monospace;
+  }
+  .scenario-btn:hover { border-color: var(--accent); color: var(--text); }
+  .scenario-btn.active {
+    background: rgba(96,165,250,0.15);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  /* Step navigation */
+  .step-nav {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    margin-bottom: 1.5rem;
+  }
+  .step-nav button {
+    padding: 0.45rem 1.2rem;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    cursor: pointer;
+    font-size: 0.9rem;
+    transition: all 0.2s;
+  }
+  .step-nav button:hover:not(:disabled) { border-color: var(--accent); background: var(--surface2); }
+  .step-nav button:disabled { opacity: 0.3; cursor: default; }
+  .step-counter {
+    font-family: 'JetBrains Mono', 'Fira Code', monospace;
+    color: var(--text-dim);
+    font-size: 0.85rem;
+  }
+  .step-dots {
+    display: flex;
+    gap: 6px;
+    margin-left: auto;
+  }
+  .step-dot {
+    width: 10px; height: 10px;
+    border-radius: 50%;
+    background: var(--border);
+    transition: all 0.3s;
+    cursor: pointer;
+  }
+  .step-dot.active { background: var(--accent); box-shadow: 0 0 8px rgba(96,165,250,0.5); }
+  .step-dot.done { background: var(--green); }
+
+  /* Main layout */
+  .main-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1.5rem;
+    margin-bottom: 1.5rem;
+  }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .panel-header {
+    padding: 0.7rem 1rem;
+    background: var(--surface2);
+    border-bottom: 1px solid var(--border);
+    font-size: 0.8rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-dim);
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .panel-header .icon { font-size: 1rem; }
+  .panel-body { padding: 1rem; }
+
+  /* Step description */
+  .step-desc {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.2rem;
+    margin-bottom: 1.5rem;
+    border-left: 3px solid var(--accent);
+  }
+  .step-title {
+    font-weight: 700;
+    font-size: 1.05rem;
+    margin-bottom: 0.4rem;
+    color: var(--accent);
+  }
+  .step-explain {
+    color: var(--text-dim);
+    font-size: 0.9rem;
+    line-height: 1.7;
+  }
+  .step-explain code {
+    background: rgba(96,165,250,0.12);
+    color: var(--cyan);
+    padding: 0.1em 0.4em;
+    border-radius: 4px;
+    font-family: 'JetBrains Mono', 'Fira Code', monospace;
+    font-size: 0.85em;
+  }
+
+  /* Code call */
+  .code-call {
+    background: var(--bg);
+    border-radius: 8px;
+    padding: 0.8rem 1rem;
+    font-family: 'JetBrains Mono', 'Fira Code', monospace;
+    font-size: 0.8rem;
+    line-height: 1.8;
+    overflow-x: auto;
+    margin-bottom: 0.5rem;
+  }
+  .code-call .kw { color: var(--purple); }
+  .code-call .fn { color: var(--accent); }
+  .code-call .str { color: var(--green); }
+  .code-call .num { color: var(--orange); }
+  .code-call .cmt { color: var(--text-dim); font-style: italic; }
+  .code-call .tag { color: var(--yellow); }
+  .code-call .arrow { color: var(--text-dim); }
+
+  /* Engine table */
+  .engine-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: 'JetBrains Mono', 'Fira Code', monospace;
+    font-size: 0.78rem;
+  }
+  .engine-table th {
+    text-align: left;
+    padding: 0.5rem 0.7rem;
+    color: var(--text-dim);
+    font-weight: 600;
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    border-bottom: 1px solid var(--border);
+  }
+  .engine-table td {
+    padding: 0.55rem 0.7rem;
+    border-bottom: 1px solid rgba(42,54,80,0.5);
+    vertical-align: top;
+  }
+  .engine-table tr { transition: all 0.3s; }
+  .engine-table tr.highlight {
+    background: rgba(96,165,250,0.08);
+  }
+  .engine-table tr.new-entry {
+    background: rgba(52,211,153,0.1);
+    animation: flashGreen 1s ease-out;
+  }
+  @keyframes flashGreen {
+    0% { background: rgba(52,211,153,0.3); }
+    100% { background: rgba(52,211,153,0.1); }
+  }
+  .engine-table tr.intent-entry {
+    background: rgba(251,191,36,0.08);
+  }
+
+  .badge {
+    display: inline-block;
+    padding: 0.1rem 0.45rem;
+    border-radius: 4px;
+    font-size: 0.7rem;
+    font-weight: 600;
+  }
+  .badge-meta { background: rgba(96,165,250,0.15); color: var(--accent); }
+  .badge-version { background: rgba(52,211,153,0.15); color: var(--green); }
+  .badge-tombstone { background: rgba(248,113,113,0.15); color: var(--red); }
+  .badge-intent { background: rgba(251,191,36,0.15); color: var(--yellow); }
+  .badge-empty { background: rgba(136,146,168,0.15); color: var(--text-dim); }
+
+  /* Byte visualization */
+  .byte-vis {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px;
+    margin: 0.5rem 0;
+    align-items: center;
+  }
+  .byte-group {
+    display: flex;
+    gap: 1px;
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .byte-cell {
+    padding: 0.25rem 0.35rem;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.7rem;
+    text-align: center;
+    min-width: 1.7rem;
+  }
+  .byte-cell.key-byte { background: rgba(96,165,250,0.2); color: var(--accent); }
+  .byte-cell.sep-byte { background: rgba(251,191,36,0.25); color: var(--yellow); }
+  .byte-cell.ts-byte { background: rgba(167,139,250,0.2); color: var(--purple); }
+  .byte-cell.tag-byte { background: rgba(52,211,153,0.2); color: var(--green); }
+  .byte-cell.val-byte { background: rgba(244,114,182,0.2); color: var(--pink); }
+  .byte-cell.tomb-byte { background: rgba(248,113,113,0.25); color: var(--red); }
+
+  .byte-label {
+    font-size: 0.65rem;
+    color: var(--text-dim);
+    margin-top: 2px;
+    text-align: center;
+  }
+  .byte-section {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  /* Full width panel */
+  .full-panel {
+    grid-column: 1 / -1;
+  }
+
+  /* Arrow connector */
+  .flow-arrow {
+    text-align: center;
+    color: var(--text-dim);
+    font-size: 1.5rem;
+    margin: 0.3rem 0;
+  }
+
+  .empty-state {
+    color: var(--text-dim);
+    font-style: italic;
+    font-size: 0.85rem;
+    text-align: center;
+    padding: 1.5rem;
+  }
+
+  /* Responsive */
+  @media (max-width: 768px) {
+    .main-grid { grid-template-columns: 1fr; }
+    body { padding: 1rem; }
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>MVCC Write Walkthrough</h1>
+  <div class="subtitle">tracing what happens inside the LSM engine, byte by byte</div>
+
+  <div class="scenario-bar" id="scenarioBar"></div>
+  <div class="step-desc" id="stepDesc"></div>
+
+  <div class="step-nav">
+    <button id="prevBtn" onclick="prevStep()">← Prev</button>
+    <button id="nextBtn" onclick="nextStep()">Next →</button>
+    <span class="step-counter" id="stepCounter"></span>
+    <div class="step-dots" id="stepDots"></div>
+  </div>
+
+  <div class="main-grid">
+    <!-- Left: What code does -->
+    <div class="panel">
+      <div class="panel-header"><span class="icon">⚡</span> Code Execution</div>
+      <div class="panel-body" id="codePanel"></div>
+    </div>
+
+    <!-- Right: Byte-level view -->
+    <div class="panel">
+      <div class="panel-header"><span class="icon">🔬</span> Byte-Level Encoding</div>
+      <div class="panel-body" id="bytePanel"></div>
+    </div>
+
+    <!-- Bottom: Engine state -->
+    <div class="panel full-panel">
+      <div class="panel-header"><span class="icon">💾</span> LSM Engine State (sorted key-value pairs on disk)</div>
+      <div class="panel-body" id="enginePanel"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+// ── Scenarios ──────────────────────────────────────────────────────
+const scenarios = [
+  {
+    name: '1. Simple Put',
+    label: 'MVCCPut("a", t=10, "100")',
+    steps: [
+      {
+        title: 'Step 0 — Starting State',
+        explain: 'The LSM engine is empty. No keys have ever been written. We\'re about to call <code>MVCCPut(engine, "a", ts(10,0), "100", nil)</code> — a non-transactional write.',
+        code: `<span class="cmt">// The call we're about to execute:</span>\n<span class="fn">MVCCPut</span>(engine, []<span class="kw">byte</span>(<span class="str">"a"</span>), ts(<span class="num">10</span>, <span class="num">0</span>), []<span class="kw">byte</span>(<span class="str">"100"</span>), <span class="kw">nil</span>)`,
+        bytes: null,
+        engine: [],
+        highlight: []
+      },
+      {
+        title: 'Step 1 — Read Existing Metadata',
+        explain: 'First, MVCCPut builds the metadata key <code>EncodeMeta("a")</code> → <code>"a" 0x00</code> and calls <code>engine.Get()</code>. Since this key has never been written, we get <code>ErrKeyNotFound</code>. That\'s fine — it means we start with a blank <code>MVCCMetadata{}</code>.',
+        code: `<span class="cmt">// Step 1: Read existing metadata</span>\nmetaKey := <span class="fn">EncodeMeta</span>(key)  <span class="cmt">// → "a" 0x00</span>\nmetaVal, err := engine.<span class="fn">Get</span>(metaKey)\n<span class="cmt">// err = ErrKeyNotFound → start with empty metadata</span>\n<span class="kw">var</span> meta MVCCMetadata{}`,
+        bytes: {
+          label: 'Metadata key encoding:',
+          sections: [
+            { label: 'raw key', cells: [{ v: '61', cls: 'key-byte' }] },
+            { label: 'separator', cells: [{ v: '00', cls: 'sep-byte' }] },
+          ],
+          note: '0x61 = ASCII "a"  —  no timestamp = metadata sentinel'
+        },
+        engine: [],
+        highlight: []
+      },
+      {
+        title: 'Step 2 — Check for Conflicting Intents',
+        explain: 'Since metadata is empty, <code>meta.HasIntent()</code> returns false (no <code>Txn</code> is set). No conflict — we\'re clear to write. This check prevents two different transactions from both writing to the same key simultaneously.',
+        code: `<span class="cmt">// Step 2: Check for conflicting intents</span>\n<span class="kw">if</span> meta.<span class="fn">HasIntent</span>() {       <span class="cmt">// → false (no Txn)</span>\n    ownIntent := txn != <span class="kw">nil</span> && *txn == *meta.Txn\n    <span class="kw">if</span> !ownIntent {\n        <span class="kw">return</span> ErrWriteIntent  <span class="cmt">// skipped!</span>\n    }\n}`,
+        bytes: null,
+        engine: [],
+        highlight: []
+      },
+      {
+        title: 'Step 3 — Write the Versioned Entry',
+        explain: 'Now the actual data write. The key is encoded as <code>"a" 0x00 &lt;desc(10)&gt;</code> — raw key + separator + descending timestamp. The value is prefixed with <code>0x01</code> (the "live" tag) followed by the actual bytes of <code>"100"</code>. This goes into the LSM engine as a regular Put.',
+        code: `<span class="cmt">// Step 3: Write the versioned entry</span>\nencKey := <span class="fn">Encode</span>(MVCCKey{\n    Key: []<span class="kw">byte</span>(<span class="str">"a"</span>),\n    Timestamp: ts(<span class="num">10</span>, <span class="num">0</span>),\n})\n<span class="cmt">// encKey = "a" 0x00 <desc(10)></span>\n\nengine.<span class="fn">Put</span>(encKey, <span class="fn">encodeMVCCValue</span>(<span class="str">"100"</span>))\n<span class="cmt">// value = 0x01 "100"  (live tag + data)</span>`,
+        bytes: {
+          label: 'Versioned key + value encoding:',
+          sections: [
+            { label: 'raw key', cells: [{ v: '61', cls: 'key-byte' }] },
+            { label: 'sep', cells: [{ v: '00', cls: 'sep-byte' }] },
+            { label: 'wall_time (desc, 8 bytes)', cells: [
+              {v:'FF',cls:'ts-byte'},{v:'FF',cls:'ts-byte'},{v:'FF',cls:'ts-byte'},{v:'FF',cls:'ts-byte'},
+              {v:'FF',cls:'ts-byte'},{v:'FF',cls:'ts-byte'},{v:'FF',cls:'ts-byte'},{v:'F5',cls:'ts-byte'}
+            ]},
+            { label: 'logical (desc, 4 bytes)', cells: [
+              {v:'FF',cls:'ts-byte'},{v:'FF',cls:'ts-byte'},{v:'FF',cls:'ts-byte'},{v:'FF',cls:'ts-byte'}
+            ]},
+          ],
+          note: 'desc(10) = XOR each byte of big-endian 10 with 0xFF → ...F5 FF FF FF FF'
+        },
+        bytesValue: {
+          label: 'Value encoding:',
+          sections: [
+            { label: 'live tag', cells: [{ v: '01', cls: 'tag-byte' }] },
+            { label: 'user data "100"', cells: [
+              { v: '31', cls: 'val-byte' },{ v: '30', cls: 'val-byte' },{ v: '30', cls: 'val-byte' }
+            ]},
+          ],
+          note: '0x31 = "1", 0x30 = "0", 0x30 = "0"'
+        },
+        engine: [
+          { key: '"a" 0x00 <desc(10)>', value: '0x01 "100"', type: 'version', badge: 'VERSION', new: true }
+        ],
+        highlight: [0]
+      },
+      {
+        title: 'Step 4 — Update Metadata',
+        explain: 'Finally, we write (or overwrite) the metadata entry. It records the newest timestamp (10), that the key is not deleted, and since <code>txn</code> is nil, there\'s no intent. The metadata is JSON-encoded and stored at <code>"a" 0x00</code>. Because metadata has no timestamp suffix, it sorts <strong>before</strong> the versioned entry.',
+        code: `<span class="cmt">// Step 4: Update metadata</span>\nmeta.Timestamp = ts(<span class="num">10</span>, <span class="num">0</span>)\nmeta.Deleted = <span class="kw">false</span>\nmeta.KeyBytes = <span class="num">1</span>   <span class="cmt">// len("a")</span>\nmeta.ValBytes = <span class="num">3</span>   <span class="cmt">// len("100")</span>\nmeta.Txn = <span class="kw">nil</span>       <span class="cmt">// no intent</span>\n\nmetaData, _ := meta.<span class="fn">Encode</span>()\n<span class="cmt">// → {"ts":{"WallTime":10},"kb":1,"vb":3}</span>\nengine.<span class="fn">Put</span>(metaKey, metaData)`,
+        bytes: {
+          label: 'Metadata key (same as Step 1):',
+          sections: [
+            { label: 'raw key', cells: [{ v: '61', cls: 'key-byte' }] },
+            { label: 'separator', cells: [{ v: '00', cls: 'sep-byte' }] },
+          ],
+          note: 'No timestamp bytes → this is the metadata sentinel'
+        },
+        engine: [
+          { key: '"a" 0x00', value: '{"ts":10, "del":false}', type: 'meta', badge: 'META', new: true },
+          { key: '"a" 0x00 <desc(10)>', value: '0x01 "100"', type: 'version', badge: 'VERSION', new: false }
+        ],
+        highlight: [0]
+      },
+      {
+        title: 'Done! — Final Engine State',
+        explain: 'Two entries now live in the LSM engine. The metadata at <code>"a" 0x00</code> sorts first (shorter key), followed by the versioned entry at <code>"a" 0x00 &lt;desc(10)&gt;</code>. When <code>MVCCGet</code> is called later, it reads metadata first to check for intents, then seeks directly to the right version.',
+        code: `<span class="cmt">// Reading it back:</span>\nval, err := <span class="fn">MVCCGet</span>(engine, []<span class="kw">byte</span>(<span class="str">"a"</span>), ts(<span class="num">15</span>,<span class="num">0</span>), ReadOptions{})\n<span class="cmt">// 1. Get metadata at "a" 0x00 → no intent, ok</span>\n<span class="cmt">// 2. Seek("a" 0x00 <desc(15)>)</span>\n<span class="cmt">// 3. Lands on "a" 0x00 <desc(10)> (newest ≤ 15)</span>\n<span class="cmt">// 4. Decode: tag=0x01 → live, value = "100"</span>\n<span class="cmt">// → returns "100" ✓</span>`,
+        bytes: null,
+        engine: [
+          { key: '"a" 0x00', value: '{"ts":10, "del":false}', type: 'meta', badge: 'META', new: false },
+          { key: '"a" 0x00 <desc(10)>', value: '0x01 "100"', type: 'version', badge: 'VERSION', new: false }
+        ],
+        highlight: [0, 1]
+      }
+    ]
+  },
+  {
+    name: '2. With Intent',
+    label: 'MVCCPut("a", t=10, "100", txn1)',
+    steps: [
+      {
+        title: 'Step 0 — Transactional Write',
+        explain: 'This time we pass a transaction ID. The write becomes an <strong>intent</strong> — a provisional version that other transactions can see but must wait on.',
+        code: `txn1 := TxnID{<span class="num">1</span>}\n<span class="fn">MVCCPut</span>(engine, []<span class="kw">byte</span>(<span class="str">"a"</span>), ts(<span class="num">10</span>,<span class="num">0</span>), []<span class="kw">byte</span>(<span class="str">"100"</span>), &txn1)`,
+        bytes: null, engine: [], highlight: []
+      },
+      {
+        title: 'Step 1–2 — Metadata Check (same as before)',
+        explain: 'Read metadata → not found → empty. Check intents → none. Identical to the non-transactional case so far.',
+        code: `metaKey := <span class="fn">EncodeMeta</span>(key)  <span class="cmt">// → "a" 0x00</span>\n<span class="cmt">// engine.Get → ErrKeyNotFound</span>\n<span class="cmt">// meta.HasIntent() → false</span>`,
+        bytes: null, engine: [], highlight: []
+      },
+      {
+        title: 'Step 3 — Write Versioned Entry (identical)',
+        explain: 'The versioned entry is written the exact same way. The engine doesn\'t know this is an intent — it\'s just bytes.',
+        code: `encKey := <span class="fn">Encode</span>(MVCCKey{Key: <span class="str">"a"</span>, Timestamp: ts(<span class="num">10</span>,<span class="num">0</span>)})\nengine.<span class="fn">Put</span>(encKey, <span class="fn">encodeMVCCValue</span>(<span class="str">"100"</span>))`,
+        bytes: null,
+        engine: [
+          { key: '"a" 0x00 <desc(10)>', value: '0x01 "100"', type: 'version', badge: 'VERSION', new: true }
+        ],
+        highlight: [0]
+      },
+      {
+        title: 'Step 4 — Metadata Records the Intent!',
+        explain: 'Here\'s the difference. Because <code>txn != nil</code>, the metadata now includes <code>Txn: &txn1</code> and <code>TxnTimestamp: ts(10)</code>. This is the "lock" — any other transaction reading or writing this key will see the intent and get <code>ErrWriteIntent</code>.',
+        code: `<span class="cmt">// The key difference from non-transactional:</span>\nmeta.Txn = &txn1            <span class="cmt">// ← INTENT marker</span>\nmeta.TxnTimestamp = ts(<span class="num">10</span>,<span class="num">0</span>) <span class="cmt">// ← when the intent sits</span>\nmeta.Timestamp = ts(<span class="num">10</span>,<span class="num">0</span>)\nmeta.Deleted = <span class="kw">false</span>\n\nmetaData, _ := meta.<span class="fn">Encode</span>()\n<span class="cmt">// → {"ts":10,"txn":[1,0,...,0],"txn_ts":10}</span>\nengine.<span class="fn">Put</span>(metaKey, metaData)`,
+        bytes: null,
+        engine: [
+          { key: '"a" 0x00', value: '{"ts":10, txn:[1,0..], txn_ts:10}', type: 'intent', badge: 'META+INTENT', new: true },
+          { key: '"a" 0x00 <desc(10)>', value: '0x01 "100"', type: 'version', badge: 'VERSION', new: false }
+        ],
+        highlight: [0]
+      },
+      {
+        title: 'What Happens When Txn2 Reads?',
+        explain: 'Another transaction tries <code>MVCCGet("a", t=15, {Txn: &txn2})</code>. It reads metadata, sees <code>Txn=[1,0..]</code> (not its own), the intent is at t=10 which is ≤ 15 (visible) → <code>ErrWriteIntent</code>. Txn2 must wait for Txn1 to commit or abort.',
+        code: `txn2 := TxnID{<span class="num">2</span>}\nval, err := <span class="fn">MVCCGet</span>(engine, <span class="str">"a"</span>, ts(<span class="num">15</span>,<span class="num">0</span>), ReadOptions{Txn: &txn2})\n\n<span class="cmt">// Step 1: Read metadata → found</span>\n<span class="cmt">// Step 2: meta.HasIntent() → TRUE</span>\n<span class="cmt">//   intentVisible = ts(10) ≤ ts(15) → true</span>\n<span class="cmt">//   ownIntent = (txn2 == txn1) → false</span>\n<span class="cmt">//   → return ErrWriteIntent ✗</span>`,
+        bytes: null,
+        engine: [
+          { key: '"a" 0x00', value: '{"ts":10, txn:[1,0..], txn_ts:10}', type: 'intent', badge: 'META+INTENT', new: false },
+          { key: '"a" 0x00 <desc(10)>', value: '0x01 "100"', type: 'version', badge: 'VERSION', new: false }
+        ],
+        highlight: [0]
+      },
+      {
+        title: 'Resolve: Txn1 Commits',
+        explain: 'When Txn1 commits, <code>MVCCResolveWriteIntent</code> clears the intent from metadata. The versioned entry stays — it\'s now a permanent committed version. The only change is the metadata: <code>Txn</code> becomes nil.',
+        code: `<span class="fn">MVCCResolveWriteIntent</span>(engine, <span class="str">"a"</span>, txn1,\n    TxnCommitted, ts(<span class="num">10</span>,<span class="num">0</span>))\n\n<span class="cmt">// meta.Txn = nil          ← intent cleared</span>\n<span class="cmt">// meta.TxnTimestamp = {}   ← cleared</span>\n<span class="cmt">// meta.Timestamp = ts(10)  ← stays</span>\n<span class="cmt">// engine.Put(metaKey, updated metadata)</span>`,
+        bytes: null,
+        engine: [
+          { key: '"a" 0x00', value: '{"ts":10, "del":false}', type: 'meta', badge: 'META', new: true },
+          { key: '"a" 0x00 <desc(10)>', value: '0x01 "100"', type: 'version', badge: 'VERSION', new: false }
+        ],
+        highlight: [0]
+      }
+    ]
+  },
+  {
+    name: '3. Multiple Versions',
+    label: 'Put "a"@t=10, then "a"@t=20',
+    steps: [
+      {
+        title: 'After First Write — "a" = "100" at t=10',
+        explain: 'We start from the state after Scenario 1. Key "a" has one version.',
+        code: `<span class="fn">MVCCPut</span>(engine, <span class="str">"a"</span>, ts(<span class="num">10</span>,<span class="num">0</span>), <span class="str">"100"</span>, <span class="kw">nil</span>)\n<span class="cmt">// done — one version exists</span>`,
+        bytes: null,
+        engine: [
+          { key: '"a" 0x00', value: '{"ts":10}', type: 'meta', badge: 'META', new: false },
+          { key: '"a" 0x00 <desc(10)>', value: '0x01 "100"', type: 'version', badge: 'VERSION', new: false }
+        ],
+        highlight: []
+      },
+      {
+        title: 'Second Write — "a" = "200" at t=20',
+        explain: 'A new version is written at t=20. The old version at t=10 is <strong>not overwritten</strong> — a new entry is added alongside it. The metadata is updated to point at the newest timestamp.',
+        code: `<span class="fn">MVCCPut</span>(engine, <span class="str">"a"</span>, ts(<span class="num">20</span>,<span class="num">0</span>), <span class="str">"200"</span>, <span class="kw">nil</span>)\n\n<span class="cmt">// Step 3: engine.Put("a" 0x00 <desc(20)>, 0x01 "200")</span>\n<span class="cmt">// Step 4: engine.Put("a" 0x00, {ts:20})</span>`,
+        bytes: null,
+        engine: [
+          { key: '"a" 0x00', value: '{"ts":20}', type: 'meta', badge: 'META', new: true },
+          { key: '"a" 0x00 <desc(20)>', value: '0x01 "200"', type: 'version', badge: 'VERSION t=20', new: true },
+          { key: '"a" 0x00 <desc(10)>', value: '0x01 "100"', type: 'version', badge: 'VERSION t=10', new: false }
+        ],
+        highlight: [0, 1]
+      },
+      {
+        title: 'Sort Order Matters!',
+        explain: 'Because timestamps are <strong>descending</strong>, <code>desc(20) &lt; desc(10)</code> in byte order. So the t=20 version sorts before the t=10 version. The engine now has: metadata → newest version → oldest version. A <code>Seek</code> at any timestamp naturally lands on the right version.',
+        code: `<span class="cmt">// desc(20) means: XOR big-endian(20) with 0xFF</span>\n<span class="cmt">// desc(10) means: XOR big-endian(10) with 0xFF</span>\n<span class="cmt">//</span>\n<span class="cmt">// Since 20 > 10, desc(20) < desc(10) in bytes</span>\n<span class="cmt">// → t=20 entry sorts BEFORE t=10 entry</span>\n<span class="cmt">//</span>\n<span class="cmt">// Seek(desc(15)) lands on desc(10) → returns "100"</span>\n<span class="cmt">// Seek(desc(25)) lands on desc(20) → returns "200"</span>`,
+        bytes: {
+          label: 'Timestamp byte comparison:',
+          sections: [
+            { label: 'desc(20) — last byte', cells: [{ v: 'EB', cls: 'ts-byte' }] },
+            { label: ' < ', cells: [{ v: '<', cls: 'sep-byte' }] },
+            { label: 'desc(10) — last byte', cells: [{ v: 'F5', cls: 'ts-byte' }] },
+          ],
+          note: '~20 = 0x...EB < ~10 = 0x...F5 → newer sorts first!'
+        },
+        engine: [
+          { key: '"a" 0x00', value: '{"ts":20}', type: 'meta', badge: 'META', new: false },
+          { key: '"a" 0x00 <desc(20)>', value: '0x01 "200"', type: 'version', badge: 'VERSION t=20', new: false },
+          { key: '"a" 0x00 <desc(10)>', value: '0x01 "100"', type: 'version', badge: 'VERSION t=10', new: false }
+        ],
+        highlight: [0, 1, 2]
+      },
+      {
+        title: 'Time Travel — Read at t=15',
+        explain: 'Reading at t=15 seeks to <code>desc(15)</code>. Since <code>desc(20) &lt; desc(15) &lt; desc(10)</code>, the seek skips past the t=20 entry and lands on the t=10 entry — exactly the version we want: the newest one not newer than 15.',
+        code: `val, _ := <span class="fn">MVCCGet</span>(engine, <span class="str">"a"</span>, ts(<span class="num">15</span>,<span class="num">0</span>), ReadOptions{})\n\n<span class="cmt">// Seek("a" 0x00 <desc(15)>)</span>\n<span class="cmt">//</span>\n<span class="cmt">// Engine scan order:</span>\n<span class="cmt">//   "a" 0x00                  ← meta (skip)</span>\n<span class="cmt">//   "a" 0x00 <desc(20)>  EB   ← too new (desc(20) < desc(15))</span>\n<span class="cmt">//   "a" 0x00 <desc(15)>  F0   ← seek target</span>\n<span class="cmt">//   "a" 0x00 <desc(10)>  F5   ← LANDS HERE ✓</span>\n<span class="cmt">//</span>\n<span class="cmt">// val = "100"</span>`,
+        bytes: null,
+        engine: [
+          { key: '"a" 0x00', value: '{"ts":20}', type: 'meta', badge: 'META', new: false },
+          { key: '"a" 0x00 <desc(20)>', value: '0x01 "200"', type: 'version', badge: 'skipped', new: false },
+          { key: '"a" 0x00 <desc(10)>', value: '0x01 "100"', type: 'version', badge: 'FOUND ✓', new: true }
+        ],
+        highlight: [2]
+      }
+    ]
+  },
+  {
+    name: '4. Delete + GC',
+    label: 'Put → Delete → GC',
+    steps: [
+      {
+        title: 'Setup: "a" = "100" at t=10',
+        explain: 'Starting with one committed version.',
+        code: `<span class="fn">MVCCPut</span>(engine, <span class="str">"a"</span>, ts(<span class="num">10</span>,<span class="num">0</span>), <span class="str">"100"</span>, <span class="kw">nil</span>)`,
+        bytes: null,
+        engine: [
+          { key: '"a" 0x00', value: '{"ts":10, "del":false}', type: 'meta', badge: 'META', new: false },
+          { key: '"a" 0x00 <desc(10)>', value: '0x01 "100"', type: 'version', badge: 'VERSION', new: false }
+        ],
+        highlight: []
+      },
+      {
+        title: 'MVCCDelete at t=20',
+        explain: 'Delete writes a <strong>tombstone</strong> version — the value is just <code>0x00</code> (one byte). The old version at t=10 stays. Metadata is updated with <code>Deleted: true</code>. The key isn\'t physically gone — it\'s been "logically" deleted at a point in time.',
+        code: `<span class="fn">MVCCDelete</span>(engine, <span class="str">"a"</span>, ts(<span class="num">20</span>,<span class="num">0</span>), <span class="kw">nil</span>)\n\n<span class="cmt">// Writes tombstone version:</span>\nencKey := <span class="fn">Encode</span>(MVCCKey{<span class="str">"a"</span>, ts(<span class="num">20</span>,<span class="num">0</span>)})\nengine.<span class="fn">Put</span>(encKey, []<span class="kw">byte</span>{<span class="num">0x00</span>})  <span class="cmt">// tombstone tag</span>`,
+        bytes: {
+          label: 'Tombstone value encoding:',
+          sections: [
+            { label: 'tombstone tag', cells: [{ v: '00', cls: 'tomb-byte' }] },
+          ],
+          note: 'Just one byte! 0x00 = dead. No user data follows.'
+        },
+        engine: [
+          { key: '"a" 0x00', value: '{"ts":20, "del":true}', type: 'meta', badge: 'META (deleted)', new: true },
+          { key: '"a" 0x00 <desc(20)>', value: '0x00', type: 'tombstone', badge: 'TOMBSTONE', new: true },
+          { key: '"a" 0x00 <desc(10)>', value: '0x01 "100"', type: 'version', badge: 'VERSION', new: false }
+        ],
+        highlight: [0, 1]
+      },
+      {
+        title: 'Time Travel Still Works',
+        explain: 'Reading at t=15 (before the delete) still returns "100". Reading at t=25 (after the delete) hits the tombstone and returns <code>ErrKeyNotFound</code>. Both versions coexist — this is the "multi-version" in MVCC.',
+        code: `<span class="cmt">// Read at t=25 → hits tombstone at t=20</span>\n_, err := <span class="fn">MVCCGet</span>(engine, <span class="str">"a"</span>, ts(<span class="num">25</span>,<span class="num">0</span>), ReadOptions{})\n<span class="cmt">// err = ErrKeyNotFound ✓</span>\n\n<span class="cmt">// Read at t=15 → skips tombstone, finds t=10</span>\nval, _ := <span class="fn">MVCCGet</span>(engine, <span class="str">"a"</span>, ts(<span class="num">15</span>,<span class="num">0</span>), ReadOptions{})\n<span class="cmt">// val = "100" ✓</span>`,
+        bytes: null,
+        engine: [
+          { key: '"a" 0x00', value: '{"ts":20, "del":true}', type: 'meta', badge: 'META (deleted)', new: false },
+          { key: '"a" 0x00 <desc(20)>', value: '0x00', type: 'tombstone', badge: 'TOMBSTONE', new: false },
+          { key: '"a" 0x00 <desc(10)>', value: '0x01 "100"', type: 'version', badge: 'VERSION', new: false }
+        ],
+        highlight: []
+      },
+      {
+        title: 'GC with threshold=25',
+        explain: 'Garbage collection runs with threshold t=25. The newest version (tombstone at t=20) is ≤ threshold. Rule 4: if the newest is a tombstone and it\'s old enough, <strong>drop everything</strong> — the key is fully dead. All entries are deleted, including metadata.',
+        code: `<span class="fn">MVCCGarbageCollect</span>(engine, ts(<span class="num">25</span>,<span class="num">0</span>))\n\n<span class="cmt">// Rule 4: newest is tombstone at t=20 ≤ 25</span>\n<span class="cmt">// → delete ALL versions:</span>\nengine.<span class="fn">Delete</span>(<span class="str">"a" 0x00 &lt;desc(20)&gt;</span>)  <span class="cmt">// tombstone</span>\nengine.<span class="fn">Delete</span>(<span class="str">"a" 0x00 &lt;desc(10)&gt;</span>)  <span class="cmt">// old version</span>\nengine.<span class="fn">Delete</span>(<span class="str">"a" 0x00</span>)             <span class="cmt">// metadata</span>\n\n<span class="cmt">// Engine is now empty — key "a" never existed</span>`,
+        bytes: null,
+        engine: [],
+        highlight: []
+      }
+    ]
+  }
+];
+
+let currentScenario = 0;
+let currentStep = 0;
+
+function renderScenarioBar() {
+  const bar = document.getElementById('scenarioBar');
+  bar.innerHTML = scenarios.map((s, i) =>
+    `<button class="scenario-btn ${i === currentScenario ? 'active' : ''}" onclick="selectScenario(${i})">${s.name}</button>`
+  ).join('');
+}
+
+function selectScenario(idx) {
+  currentScenario = idx;
+  currentStep = 0;
+  render();
+}
+
+function render() {
+  const scenario = scenarios[currentScenario];
+  const step = scenario.steps[currentStep];
+
+  renderScenarioBar();
+
+  // Step description
+  document.getElementById('stepDesc').innerHTML = `
+    <div class="step-title">${step.title}</div>
+    <div class="step-explain">${step.explain}</div>
+  `;
+
+  // Step nav
+  document.getElementById('prevBtn').disabled = currentStep === 0;
+  document.getElementById('nextBtn').disabled = currentStep === scenario.steps.length - 1;
+  document.getElementById('stepCounter').textContent = `${currentStep + 1} / ${scenario.steps.length}`;
+
+  // Dots
+  document.getElementById('stepDots').innerHTML = scenario.steps.map((_, i) =>
+    `<div class="step-dot ${i === currentStep ? 'active' : i < currentStep ? 'done' : ''}" onclick="goToStep(${i})"></div>`
+  ).join('');
+
+  // Code panel
+  document.getElementById('codePanel').innerHTML = `<div class="code-call">${step.code}</div>`;
+
+  // Byte panel
+  let byteHtml = '';
+  if (step.bytes) {
+    byteHtml += renderByteVis(step.bytes);
+  }
+  if (step.bytesValue) {
+    byteHtml += '<div class="flow-arrow">↓</div>' + renderByteVis(step.bytesValue);
+  }
+  if (!step.bytes && !step.bytesValue) {
+    byteHtml = '<div class="empty-state">No byte encoding in this step</div>';
+  }
+  document.getElementById('bytePanel').innerHTML = byteHtml;
+
+  // Engine panel
+  if (step.engine.length === 0) {
+    document.getElementById('enginePanel').innerHTML = '<div class="empty-state">Engine is empty — no entries yet</div>';
+  } else {
+    let tbl = '<table class="engine-table"><thead><tr><th>#</th><th>Engine Key (sorted)</th><th>Engine Value</th><th>Type</th></tr></thead><tbody>';
+    step.engine.forEach((e, i) => {
+      const cls = [
+        step.highlight.includes(i) ? 'highlight' : '',
+        e.new ? 'new-entry' : '',
+        e.type === 'intent' ? 'intent-entry' : ''
+      ].filter(Boolean).join(' ');
+      const badgeCls = e.type === 'meta' ? 'badge-meta' :
+                       e.type === 'version' ? 'badge-version' :
+                       e.type === 'tombstone' ? 'badge-tombstone' :
+                       e.type === 'intent' ? 'badge-intent' : 'badge-empty';
+      tbl += `<tr class="${cls}">
+        <td style="color:var(--text-dim)">${i}</td>
+        <td>${e.key}</td>
+        <td>${e.value}</td>
+        <td><span class="badge ${badgeCls}">${e.badge}</span></td>
+      </tr>`;
+    });
+    tbl += '</tbody></table>';
+    document.getElementById('enginePanel').innerHTML = tbl;
+  }
+}
+
+function renderByteVis(bv) {
+  let html = `<div style="font-size:0.8rem;color:var(--text-dim);margin-bottom:0.4rem">${bv.label}</div>`;
+  html += '<div class="byte-vis">';
+  bv.sections.forEach(sec => {
+    html += '<div class="byte-section">';
+    html += '<div class="byte-group">';
+    sec.cells.forEach(c => {
+      html += `<div class="byte-cell ${c.cls}">${c.v}</div>`;
+    });
+    html += '</div>';
+    html += `<div class="byte-label">${sec.label}</div>`;
+    html += '</div>';
+  });
+  html += '</div>';
+  if (bv.note) {
+    html += `<div style="font-size:0.72rem;color:var(--text-dim);margin-top:0.5rem;font-style:italic">${bv.note}</div>`;
+  }
+  return html;
+}
+
+function nextStep() {
+  const max = scenarios[currentScenario].steps.length - 1;
+  if (currentStep < max) { currentStep++; render(); }
+}
+function prevStep() {
+  if (currentStep > 0) { currentStep--; render(); }
+}
+function goToStep(i) {
+  currentStep = i;
+  render();
+}
+
+// Keyboard nav
+document.addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight' || e.key === ' ') { e.preventDefault(); nextStep(); }
+  if (e.key === 'ArrowLeft') { e.preventDefault(); prevStep(); }
+});
+
+render();
+</script>
+</body>
+</html>

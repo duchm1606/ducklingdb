@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Core Dumped — MVCC: Why Your Database Keeps Old Versions of Everything</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:ital,wght@0,400;0,600;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;1,400&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg:         #ffffff;
+    --surface:    #f5f6fa;
+    --surface2:   #edf0f7;
+    --border:     #dde1ed;
+    --green:      #0d7a50;
+    --green-dim:  #0d7a50;
+    --amber:      #a0620a;
+    --blue:       #1a56b0;
+    --red:        #c0392b;
+    --purple:     #6b3fa0;
+    --text:       #1a1d2e;
+    --text-muted: #5a6080;
+    --text-dim:   #a0a8c4;
+    --code-bg:    #f3f4f8;
+    --radius:     6px;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'IBM Plex Sans', sans-serif;
+    font-size: 16px;
+    line-height: 1.8;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  header {
+    border-bottom: 1px solid var(--border);
+    padding: 1rem 0;
+  }
+  .header-inner {
+    max-width: 760px; margin: 0 auto; padding: 0 2rem;
+    display: flex; align-items: center; gap: 1rem;
+  }
+  .logo {
+    font-family: 'IBM Plex Mono', monospace; font-weight: 600;
+    font-size: 15px; color: var(--green); letter-spacing: -0.5px;
+  }
+  .logo span { color: var(--text-muted); }
+  .tag {
+    font-family: 'IBM Plex Mono', monospace; font-size: 11px;
+    padding: 3px 8px; background: var(--surface2);
+    border: 1px solid var(--border); border-radius: 3px;
+    color: var(--text-muted); letter-spacing: 0.05em; text-transform: uppercase;
+  }
+
+  .container { max-width: 760px; margin: 0 auto; padding: 0 2rem 6rem; }
+  p { margin-bottom: 1.4rem; }
+
+  /* Hero */
+  .hero {
+    padding: 4rem 0 3rem;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 3rem;
+  }
+  .hero-meta {
+    font-family: 'IBM Plex Mono', monospace; font-size: 12px;
+    color: var(--text-muted); letter-spacing: 0.06em; text-transform: uppercase;
+    margin-bottom: 1.25rem; display: flex; gap: 1.5rem; align-items: center;
+  }
+  .hero-meta .dot {
+    width: 6px; height: 6px; border-radius: 50%; background: var(--green);
+    display: inline-block; animation: blink 1.2s step-end infinite;
+  }
+  @keyframes blink { 0%,100%{opacity:1} 50%{opacity:0} }
+
+  h1 {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: clamp(1.8rem, 5vw, 2.8rem); font-weight: 600;
+    line-height: 1.15; color: #1a1d2e; letter-spacing: -1px; margin-bottom: 1.25rem;
+  }
+  h1 .accent { color: var(--green); }
+  .subtitle { font-size: 17px; color: var(--text-muted); line-height: 1.7; max-width: 600px; }
+
+  /* Headings */
+  h2 {
+    font-family: 'IBM Plex Mono', monospace; font-size: 1.2rem; font-weight: 600;
+    color: var(--amber); margin: 3rem 0 1rem; letter-spacing: -0.3px;
+    display: flex; align-items: center; gap: 0.6rem;
+  }
+  h2::before { content: '##'; color: var(--text-dim); font-size: 0.9rem; }
+
+  h3 {
+    font-family: 'IBM Plex Mono', monospace; font-size: 1rem; font-weight: 600;
+    color: var(--blue); margin: 2rem 0 0.75rem;
+  }
+  h3::before { content: '> '; color: var(--text-dim); }
+
+  /* Inline text */
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  strong { color: #0f1120; font-weight: 500; }
+  em { color: var(--purple); font-style: italic; }
+
+  /* Code */
+  code {
+    font-family: 'IBM Plex Mono', monospace; font-size: 0.85em;
+    background: var(--surface2); color: #0d6b3f;
+    padding: 2px 6px; border-radius: 3px; border: 1px solid var(--border);
+  }
+  pre {
+    background: var(--code-bg); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 1.5rem; overflow-x: auto;
+    margin: 1.5rem 0; position: relative;
+  }
+  pre .lang-badge {
+    position: absolute; top: 0.6rem; right: 0.75rem;
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px;
+    text-transform: uppercase; letter-spacing: 0.1em; color: var(--text-dim);
+  }
+  pre code {
+    background: none; border: none; padding: 0;
+    font-size: 13.5px; color: #2c3050; line-height: 1.7;
+  }
+  .kw  { color: #6b3fa0; }
+  .fn  { color: #1a56b0; }
+  .str { color: #a0620a; }
+  .cm  { color: #9aa0be; font-style: italic; }
+  .num { color: #0d7a50; }
+  .typ { color: #1a8060; }
+
+  /* Callout boxes */
+  .callout {
+    background: var(--surface); border-left: 3px solid var(--green);
+    border-radius: 0 var(--radius) var(--radius) 0;
+    padding: 1rem 1.25rem; margin: 1.5rem 0;
+  }
+  .callout.warn  { border-color: var(--amber); }
+  .callout.info  { border-color: var(--blue); }
+  .callout.tip   { border-color: var(--purple); }
+  .callout-label {
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 0.5rem;
+    color: var(--green);
+  }
+  .callout.warn .callout-label { color: var(--amber); }
+  .callout.info .callout-label { color: var(--blue); }
+  .callout.tip  .callout-label { color: var(--purple); }
+  .callout p { margin-bottom: 0; }
+
+  /* Section divider */
+  .section-divider {
+    display: flex; align-items: center; gap: 1rem;
+    margin: 3rem 0; color: var(--text-dim);
+    font-family: 'IBM Plex Mono', monospace; font-size: 12px;
+  }
+  .section-divider::before, .section-divider::after {
+    content: ''; flex: 1; height: 1px; background: var(--border);
+  }
+
+  /* Footer */
+  footer { border-top: 1px solid var(--border); margin-top: 4rem; padding: 2rem 0; }
+  .footer-inner {
+    max-width: 760px; margin: 0 auto; padding: 0 2rem;
+    display: flex; justify-content: space-between; align-items: center;
+    font-family: 'IBM Plex Mono', monospace; font-size: 12px; color: var(--text-dim);
+  }
+  .footer-inner span { color: var(--green); }
+
+  /* Version chain diagram */
+  .version-chain {
+    margin: 2rem 0;
+    overflow-x: auto;
+  }
+  .version-chain-inner {
+    display: flex; align-items: center; gap: 0; min-width: 600px;
+  }
+  .ver-block {
+    border: 1.5px solid var(--border); border-radius: 6px;
+    background: var(--surface); flex-shrink: 0;
+    width: 130px;
+  }
+  .ver-block.active {
+    border-color: #a8ddc5; background: #edfaf3;
+  }
+  .ver-block.deleted {
+    border-color: #e8cca0; background: #fdf5e6; opacity: 0.75;
+  }
+  .ver-header {
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 0.1em;
+    padding: 5px 10px; border-bottom: 1px solid var(--border);
+    color: var(--text-dim);
+  }
+  .ver-block.active .ver-header { color: var(--green); border-color: #a8ddc5; }
+  .ver-block.deleted .ver-header { color: var(--amber); border-color: #e8cca0; }
+  .ver-body {
+    padding: 8px 10px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 11px;
+    color: var(--text-muted); line-height: 1.6;
+  }
+  .ver-arrow {
+    font-size: 18px; color: var(--text-dim);
+    padding: 0 8px; flex-shrink: 0;
+  }
+  .ver-label {
+    font-family: 'IBM Plex Mono', monospace; font-size: 11px;
+    color: var(--text-muted); text-align: center;
+    margin-top: 0.5rem;
+  }
+
+  /* Visibility table */
+  .pcb-table { width: 100%; border-collapse: collapse; margin: 1.5rem 0; font-size: 14px; }
+  .pcb-table th { text-align: left; font-family: 'IBM Plex Mono', monospace; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-dim); padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--border); }
+  .pcb-table td { padding: 0.6rem 0.75rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+  .pcb-table td:first-child { font-family: 'IBM Plex Mono', monospace; font-size: 12.5px; color: var(--green); white-space: nowrap; }
+  .pcb-table td:last-child  { color: var(--text-muted); font-size: 14px; }
+  .pcb-table tr:last-child td { border-bottom: none; }
+
+  /* Timeline diagram */
+  .timeline {
+    margin: 2rem 0; overflow-x: auto;
+  }
+  .tl-inner {
+    min-width: 560px;
+  }
+  .tl-row {
+    display: flex; align-items: center; gap: 0; margin-bottom: 4px;
+  }
+  .tl-label {
+    font-family: 'IBM Plex Mono', monospace; font-size: 11px;
+    color: var(--text-muted); width: 80px; flex-shrink: 0; text-align: right;
+    padding-right: 12px;
+  }
+  .tl-bar {
+    height: 28px; border-radius: 3px; display: flex; align-items: center;
+    padding: 0 10px;
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px; font-weight: 600;
+    letter-spacing: 0.05em; white-space: nowrap;
+  }
+  .tl-write { background: #edfaf3; border: 1px solid #a8ddc5; color: var(--green); }
+  .tl-read  { background: #eaf1fb; border: 1px solid #b0c9ee; color: var(--blue); }
+  .tl-wait  { background: var(--surface2); border: 1px solid var(--border); color: var(--text-dim); }
+  .tl-axis {
+    display: flex; align-items: center;
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px; color: var(--text-dim);
+    padding-left: 80px; margin-top: 6px;
+  }
+  .tl-tick { margin-right: 44px; }
+
+  /* State machine SVG wrapper */
+  .state-diagram {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 1rem; margin: 2rem 0;
+    overflow-x: auto;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="header-inner">
+    <div class="logo">core<span>_</span>dumped</div>
+    <div class="tag">databases</div>
+    <div class="tag">concurrency</div>
+  </div>
+</header>
+
+<div class="container">
+
+  <div class="hero">
+    <div class="hero-meta">
+      <span class="dot"></span>
+      <span>April 2026</span>
+      <span>·</span>
+      <span>~12 min read</span>
+      <span>·</span>
+      <span>DDIA ch.7 · Database Internals</span>
+    </div>
+    <h1>Why Does Your Database Keep <span class="accent">Old Versions</span> of Everything?</h1>
+    <p class="subtitle">A deep dive into Multi-Version Concurrency Control — the mechanism that lets readers and writers coexist without stepping on each other.</p>
+  </div>
+
+  <!-- SECTION 1: HOOK (Style 1 — Pain Point) -->
+  <p>You've got a long-running analytics query scanning millions of rows — and suddenly every write in the system grinds to a halt. The readers are holding shared locks. The writers are queued behind them. Your throughput graph just fell off a cliff, and your on-call engineer is staring at a wall of lock-wait timeouts.</p>
+
+  <p>This is the fundamental tension of concurrent database access: readers and writers fighting over the same data. The brute-force fix is locks — the writer locks the row, everyone else waits. It works, but it turns your database into a single-lane bridge at rush hour.</p>
+
+  <p>The smarter answer — the one that PostgreSQL, MySQL InnoDB, Oracle, and most serious databases converged on — is <strong>Multi-Version Concurrency Control</strong>, or <code>MVCC</code>. The big idea: instead of making readers wait, just give them an older version of the data. No waiting. No locks. The reader gets a consistent snapshot; the writer moves on.</p>
+
+  <div class="callout">
+    <div class="callout-label">Core idea</div>
+    <p>MVCC never updates data in place. Every write creates a <em>new version</em> of a row, tagged with the transaction that wrote it. Old versions stick around so concurrent readers can still see the world as it was when their transaction started — even while new writes are landing.</p>
+  </div>
+
+  <!-- SECTION 2: THE VERSIONING MECHANISM -->
+  <h2>The Versioning Mechanism</h2>
+
+  <p>Think of your database table like a time-capsule filing cabinet. Instead of replacing a document when it changes, you add a new copy on top and write the date on both: "this version was filed at time T, and was superseded at time T+1." The old version doesn't get shredded immediately — it stays until everyone who might need it has left the building.</p>
+
+  <p>That's almost exactly what MVCC does. Every row in the table carries two hidden metadata columns:</p>
+
+  <table class="pcb-table">
+    <thead><tr><th>Field</th><th>What it holds</th></tr></thead>
+    <tbody>
+      <tr><td>created_by</td><td>The transaction ID (txid) that inserted this version of the row.</td></tr>
+      <tr><td>deleted_by</td><td>The txid that logically deleted this version. Empty until then.</td></tr>
+    </tbody>
+  </table>
+
+  <p>There are no destructive overwrites. An <code>UPDATE</code> is internally implemented as two operations: mark the old version with <code>deleted_by = current_txid</code>, then insert a new version with <code>created_by = current_txid</code>. The table now holds both versions simultaneously.</p>
+
+  <p>Here's what that looks like for account #42, whose balance changes from $500 to $400 when transaction 13 runs a deduction:</p>
+
+  <div class="version-chain">
+    <div class="version-chain-inner">
+      <div class="ver-block deleted">
+        <div class="ver-header">version 1 (old)</div>
+        <div class="ver-body">
+          balance: $500<br>
+          created_by: <strong>txid 5</strong><br>
+          deleted_by: <strong>txid 13</strong>
+        </div>
+      </div>
+      <div class="ver-arrow">→</div>
+      <div class="ver-block active">
+        <div class="ver-header">version 2 (current)</div>
+        <div class="ver-body">
+          balance: $400<br>
+          created_by: <strong>txid 13</strong><br>
+          deleted_by: (empty)
+        </div>
+      </div>
+    </div>
+    <div class="ver-label">account #42 — two versions coexist in the table</div>
+  </div>
+
+  <p>From the outside, the row "changed." Under the hood, two versions coexist, and which one you see depends entirely on <em>when your transaction started</em>.</p>
+
+  <div class="callout warn">
+    <div class="callout-label">Gotcha</div>
+    <p>These metadata fields are physical, not just logical. In PostgreSQL they're literally stored as <code>xmin</code> and <code>xmax</code> on every heap tuple. Every row in your database carries this overhead — which is one reason MVCC tables grow faster than you expect under heavy write loads.</p>
+  </div>
+
+  <!-- SECTION 3: SNAPSHOT ISOLATION -->
+  <h2>The Snapshot: Freezing the World at Transaction Start</h2>
+
+  <p><em>Imagine you're photographing a busy intersection at noon.</em> The photo captures exactly what was there at that moment — cars mid-turn, a pedestrian mid-step. An hour later, the intersection looks different. But your photo doesn't change. You can study your noon photo at 3pm and see a perfectly consistent, frozen moment.</p>
+
+  <p>When a transaction starts in an MVCC database, it takes exactly that kind of snapshot. The database records, at that instant, the set of all transactions that are currently in-progress. Everything after that moment — every new write that commits — is invisible to this transaction. It lives in its own frozen noon-photo of the data.</p>
+
+  <p>This is called <strong>snapshot isolation</strong>, and it's the isolation level MVCC is purpose-built for.</p>
+
+  <h3>The Visibility Rules</h3>
+
+  <p>When transaction <code>T</code> reads a row, the database checks each version against four rules to decide which one <code>T</code> is allowed to see:</p>
+
+  <pre><code><span class="lang-badge">PSEUDOCODE</span><span class="kw">function</span> <span class="fn">is_visible</span>(version, reader_txid, reader_snapshot):
+  <span class="cm">-- Rule 1: Ignore writes from transactions still in-progress when T started</span>
+  <span class="kw">if</span> version.created_by <span class="kw">in</span> reader_snapshot.in_progress:
+    <span class="kw">return</span> <span class="num">false</span>
+
+  <span class="cm">-- Rule 2: Ignore writes from aborted transactions</span>
+  <span class="kw">if</span> status(version.created_by) == <span class="str">ABORTED</span>:
+    <span class="kw">return</span> <span class="num">false</span>
+
+  <span class="cm">-- Rule 3: Ignore writes from transactions that started after T</span>
+  <span class="kw">if</span> version.created_by > reader_txid:
+    <span class="kw">return</span> <span class="num">false</span>
+
+  <span class="cm">-- Rule 4: If this version was deleted, check if the deletion is visible</span>
+  <span class="kw">if</span> version.deleted_by <span class="kw">is not null</span>:
+    <span class="kw">if</span> status(version.deleted_by) == <span class="str">COMMITTED</span>
+      <span class="kw">and</span> version.deleted_by <span class="kw">not in</span> reader_snapshot.in_progress
+      <span class="kw">and</span> version.deleted_by &lt;= reader_txid:
+      <span class="kw">return</span> <span class="num">false</span>  <span class="cm">-- deletion is visible; row is gone</span>
+
+  <span class="kw">return</span> <span class="num">true</span>  <span class="cm">-- this version is visible to T</span>
+</code></pre>
+
+  <p>Put plainly: a version is visible to you if the transaction that <em>created</em> it had already committed before your snapshot was taken, and the transaction that <em>deleted</em> it (if any) had not yet committed when your snapshot was taken.</p>
+
+  <div class="callout">
+    <div class="callout-label">Core idea</div>
+    <p>Readers never block writers. Writers never block readers. Each transaction sees a consistent slice of the database frozen at its start time — with zero lock contention between reading and writing paths.</p>
+  </div>
+
+  <!-- SECTION 4: CONCURRENT EXAMPLE -->
+  <h2>Watching Two Transactions Coexist</h2>
+
+  <p>Let's make this concrete. Two transactions run in parallel: <code>txid 12</code> is a long-running analytics query reading account balances; <code>txid 13</code> is a bank transfer that moves $100 from account 2 to account 1.</p>
+
+  <div class="timeline">
+    <div class="tl-inner">
+      <div class="tl-row">
+        <div class="tl-label">txid 12</div>
+        <div class="tl-bar tl-read" style="width:320px;">BEGIN → reads accounts (snapshot at t=12)</div>
+        <div style="width:12px"></div>
+        <div class="tl-bar tl-read" style="width:160px;">still reading…</div>
+        <div style="width:12px"></div>
+        <div class="tl-bar tl-read" style="width:80px;">COMMIT</div>
+      </div>
+      <div class="tl-row" style="margin-top:8px;">
+        <div class="tl-label">txid 13</div>
+        <div class="tl-bar tl-wait" style="width:80px; opacity:0.3;">…</div>
+        <div style="width:12px"></div>
+        <div class="tl-bar tl-write" style="width:200px;">BEGIN → deduct $100 → COMMIT</div>
+      </div>
+    </div>
+  </div>
+
+  <p><code>txid 13</code> commits successfully mid-way through <code>txid 12</code>'s read. But <code>txid 12</code> doesn't see the change — it took its snapshot before txid 13 started. It still reads the old <code>$500</code> balance for account 2. Neither transaction waited for the other.</p>
+
+  <p>This is exactly the "anomaly" snapshot isolation is designed to <em>allow</em>: a reader can see slightly stale data. That trade-off is almost always worth it — the alternative is serializable isolation with heavy locking, which is far more expensive.</p>
+
+  <div class="callout warn">
+    <div class="callout-label">Gotcha — Write Skew</div>
+    <p>Snapshot isolation prevents dirty reads, non-repeatable reads, and phantom reads — but it does <em>not</em> prevent <strong>write skew</strong>. Two transactions can each read the same data, make a decision based on it, and write conflicting results — without ever seeing each other's writes. For true serializability you need additional mechanisms like <code>SELECT FOR UPDATE</code> or Serializable Snapshot Isolation (SSI).</p>
+  </div>
+
+  <!-- SECTION 5: GARBAGE COLLECTION -->
+  <h2>The Cleanup Problem: Vacuum and GC</h2>
+
+  <p>If old versions stick around forever, your database fills up with dead rows that nobody will ever read again. MVCC databases need a garbage collection mechanism — PostgreSQL calls it <strong>VACUUM</strong>, other systems call it simply GC or purge.</p>
+
+  <p>The question GC has to answer is: <em>is there any live transaction that could still need this old version?</em> Once the answer is definitively "no" — once every transaction that started before this version was superseded has committed or aborted — the version is safe to remove.</p>
+
+  <pre><code><span class="lang-badge">PSEUDOCODE</span><span class="cm">-- Simplified GC decision</span>
+<span class="kw">function</span> <span class="fn">can_vacuum</span>(version):
+  oldest_active_txid = <span class="fn">get_oldest_active_snapshot</span>()
+
+  <span class="cm">-- If the version was deleted by a committed txid that even the oldest</span>
+  <span class="cm">-- running transaction can no longer see, it's dead to everyone</span>
+  <span class="kw">if</span> version.deleted_by <span class="kw">is not null</span>
+    <span class="kw">and</span> status(version.deleted_by) == <span class="str">COMMITTED</span>
+    <span class="kw">and</span> version.deleted_by &lt; oldest_active_txid:
+    <span class="kw">return</span> <span class="num">true</span>  <span class="cm">-- safe to remove</span>
+
+  <span class="kw">return</span> <span class="num">false</span>
+</code></pre>
+
+  <p>There's a nasty edge case here: a <strong>long-running transaction</strong>. If a transaction starts and then sits idle for hours (maybe a developer left a transaction open), the <code>oldest_active_txid</code> never advances. The GC can't reclaim anything created before that transaction started, and your table balloons. PostgreSQL will warn you about this — it's called "transaction ID wraparound," and in extreme cases it can bring down a database.</p>
+
+  <div class="callout tip">
+    <div class="callout-label">Fun edge case</div>
+    <p>PostgreSQL's transaction IDs are 32-bit integers. That gives you about 2 billion transactions before the counter wraps around. If it wraps without proper vacuuming, the DB cannot determine which versions are older — and will refuse writes entirely as a safety measure. This is the dreaded <strong>XID wraparound</strong> problem. It's rare, but it has taken down production databases at scale.</p>
+  </div>
+
+  <!-- SECTION 6: MVCC VS LOCKING -->
+  <h2>MVCC vs. Lock-Based Concurrency</h2>
+
+  <p>The traditional alternative to MVCC is <strong>two-phase locking (2PL)</strong>: a reader acquires a shared lock; a writer acquires an exclusive lock; they block each other. Simple, provably correct, and a severe bottleneck when reads are long and common.</p>
+
+  <p>The comparison isn't close for read-heavy workloads:</p>
+
+  <table class="pcb-table">
+    <thead><tr><th>Property</th><th>Two-Phase Locking</th><th>MVCC</th></tr></thead>
+    <tbody>
+      <tr><td>Reader blocks writer?</td><td>Yes (shared lock)</td><td>No — reads never block</td></tr>
+      <tr><td>Writer blocks reader?</td><td>Yes (exclusive lock)</td><td>No — old version serves the reader</td></tr>
+      <tr><td>Consistent snapshots</td><td>Expensive (predicate locks)</td><td>Cheap (snapshot at txid)</td></tr>
+      <tr><td>Storage overhead</td><td>Low (one version per row)</td><td>Higher (multiple versions)</td></tr>
+      <tr><td>GC required?</td><td>No</td><td>Yes (VACUUM / purge)</td></tr>
+      <tr><td>Long-running read impact</td><td>Blocks writers</td><td>Delays GC; table bloat risk</td></tr>
+    </tbody>
+  </table>
+
+  <p>The downside is real: MVCC trades lock contention for storage overhead and GC complexity. A table with heavy write churn will accumulate dead versions faster than GC can clean them. Tuning your VACUUM schedule and avoiding long-idle transactions are the main operational knobs.</p>
+
+  <div class="section-divider">mental model</div>
+
+  <!-- WRAP-UP -->
+  <h2>The Mental Model You Should Walk Away With</h2>
+
+  <p>MVCC is fundamentally about time. Each transaction gets a frozen moment — a snapshot of the database as it existed when the transaction started. Writes don't destroy the past; they append a new future. The visibility rules are just a consistent answer to: <em>"given when you started, what is the most recent version of this row that you're allowed to see?"</em></p>
+
+  <p>The three pieces you need to hold in your head when implementing it:</p>
+
+  <p><strong>1. Version tagging:</strong> every row version carries <code>created_by</code> and <code>deleted_by</code> txids. Writes are always insert + logical-delete, never in-place update.</p>
+
+  <p><strong>2. Snapshot at transaction start:</strong> record which txids were in-progress when your transaction began. Apply the four visibility rules on every read to filter versions.</p>
+
+  <p><strong>3. Garbage collection:</strong> periodically scan for versions whose <code>deleted_by</code> txid is older than the oldest active snapshot, and reclaim their space.</p>
+
+  <div class="callout info">
+    <div class="callout-label">References</div>
+    <p><em>Designing Data-Intensive Applications</em> — Martin Kleppmann, Chapter 7: Transactions (pp. 237–241, Snapshot Isolation and Repeatable Read). <em>Database Internals</em> — Alex Petrov, concurrency control chapters. Both are the primary sources for this article.</p>
+  </div>
+
+  <p><strong>Next up:</strong> Now that you know what versions look like on disk, how do you actually <em>find</em> the right version fast? That's the job of MVCC-aware indexes — and it's trickier than it sounds.</p>
+
+</div>
+
+<footer>
+  <div class="footer-inner">
+    <div>core_dumped · databases series</div>
+    <div>written with <span>♥</span> and too many context switches</div>
+  </div>
+</footer>
+
+</body>
+</html>
