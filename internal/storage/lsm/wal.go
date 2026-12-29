@@ -100,6 +100,9 @@ func (w *WAL) WriteAll(entries []Entry, sync bool) error {
 	return w.append(&Entry{Op: opBatch, Value: encoded}, sync)
 }
 
+// Sync waits until everything written so far is on disk.
+func (w *WAL) Sync() error { return w.fp.Sync() }
+
 // decodeBatch splits the value of an opBatch record. The record's own checksum
 // has already passed, so any failure here is a bug rather than a torn write.
 func decodeBatch(encoded []byte) ([]Entry, error) {

@@ -229,3 +229,32 @@ func TestUnrefUnderflowPanics(t *testing.T) {
 	_ = independent.Unref() // sole reference → 0, closes the handle
 	_ = independent.Unref() // underflow → must panic
 }
+
+// Writers that commit at the same time share the wait for the disk.
+func TestConcurrentCommitsShareTheSync(t *testing.T) {
+	engine, err := OpenLSM(LSMOptions{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	commitAll := func(writers, each int) time.Duration {
+		start := time.Now()
+		var wg sync.WaitGroup
+		for w := range writers {
+			wg.Go(func() {
+				for i := range each {
+					if err := engine.Put(fmt.Appendf(nil, "%d/%d", w, i), []byte("v")); err != nil {
+						t.Error(err)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		return time.Since(start)
+	}
+	const each = 30
+	alone := commitAll(1, each)
+	if together := commitAll(16, each); together > 6*alone {
+		t.Errorf("16 writers took %s for %d commits each, a single one %s", together, each, alone)
+	}
+}

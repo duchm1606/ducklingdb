@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/duchm1606/ducklingdb/internal/storage"
 )
@@ -34,10 +35,17 @@ type LSMOptions struct {
 // Read path: active MemTable → L0 SSTables (newest first) → L1, L2, … with
 // tombstone filtering applied at the iterator layer for scans.
 //
+// Writers wait for the disk outside of the engine's lock, so that one fsync does for
+// all who have written in the meantime.
+//
 // Crash safety: every metadata change goes through the dual-slot MetaStore.
 // A crash at any point leaves the engine in a consistent state.
 type LSMEngine struct {
 	mu                sync.RWMutex
+	failed            error         // of a write; nothing may be written after it
+	written           atomic.Uint64 // how many writes the WAL has taken
+	syncMu            sync.Mutex
+	synced            uint64 // so many of them are on disk; guarded by syncMu
 	dir               string
 	wal               *WAL
 	mem               *MemTable
@@ -105,15 +113,7 @@ func OpenLSM(opts LSMOptions) (*LSMEngine, error) {
 }
 
 func (e *LSMEngine) Put(key, value []byte) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	if err := e.wal.Append(&Entry{Key: key, Value: value, Op: OpPut}); err != nil {
-		return fmt.Errorf("WAL append: %w", err)
-	}
-
-	e.mem.Put(key, value)
-	return e.maybeFlushLocked()
+	return e.write([]Entry{{Key: key, Value: value, Op: OpPut}}, true)
 }
 
 func (e *LSMEngine) Get(key []byte) ([]byte, error) {
@@ -165,15 +165,56 @@ func (e *LSMEngine) Get(key []byte) ([]byte, error) {
 }
 
 func (e *LSMEngine) Delete(key []byte) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	return e.write([]Entry{{Key: key, Op: OpDelete}}, true)
+}
 
-	if err := e.wal.Append(&Entry{Key: key, Op: OpDelete}); err != nil {
-		return fmt.Errorf("WAL append: %w", err)
+// write applies entries atomically. With sync, they are on disk when it returns.
+func (e *LSMEngine) write(entries []Entry, sync bool) error {
+	if len(entries) == 0 {
+		return nil
 	}
+	e.mu.Lock()
+	ticket, err := e.writeLocked(entries)
+	e.mu.Unlock()
+	if err != nil || !sync {
+		return err
+	}
+	return e.syncThrough(ticket)
+}
 
-	e.mem.Delete(key)
-	return e.maybeFlushLocked()
+func (e *LSMEngine) writeLocked(entries []Entry) (ticket uint64, err error) {
+	if e.failed != nil {
+		return 0, e.failed
+	}
+	if err := e.wal.WriteAll(entries, false); err != nil {
+		// There may be half a record now, and replay would stop there.
+		e.failed = fmt.Errorf("WAL write: %w", err)
+		return 0, e.failed
+	}
+	applyEntriesToMemTable(e.mem, entries)
+	ticket = e.written.Add(1)
+	return ticket, e.maybeFlushLocked()
+}
+
+// syncThrough returns once the first n writes are on disk. Whoever gets to call fsync
+// does so for everyone else who is waiting.
+func (e *LSMEngine) syncThrough(n uint64) error {
+	e.syncMu.Lock()
+	defer e.syncMu.Unlock()
+	if e.synced >= n {
+		return nil
+	}
+	written := e.written.Load()
+	if err := e.wal.Sync(); err != nil {
+		// The kernel may have dropped what it could not write.
+		err = fmt.Errorf("WAL sync: %w", err)
+		e.mu.Lock()
+		e.failed = err
+		e.mu.Unlock()
+		return err
+	}
+	e.synced = written
+	return nil
 }
 
 func (e *LSMEngine) NewIterator() (storage.Iterator, error) {
@@ -412,21 +453,9 @@ func (b *lsmBatch) Delete(key []byte) {
 	})
 }
 
-func (b *lsmBatch) Commit() error { return b.commit(true) }
+func (b *lsmBatch) Commit() error { return b.engine.write(b.entries, true) }
 
-func (b *lsmBatch) CommitNoSync() error { return b.commit(false) }
-
-func (b *lsmBatch) commit(sync bool) error {
-	b.engine.mu.Lock()
-	defer b.engine.mu.Unlock()
-
-	if err := b.engine.wal.WriteAll(b.entries, sync); err != nil {
-		return fmt.Errorf("batch WAL write: %w", err)
-	}
-
-	applyEntriesToMemTable(b.engine.mem, b.entries)
-	return b.engine.maybeFlushLocked()
-}
+func (b *lsmBatch) CommitNoSync() error { return b.engine.write(b.entries, false) }
 
 func (b *lsmBatch) Reset() {
 	b.entries = b.entries[:0]
