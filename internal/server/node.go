@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +22,7 @@ import (
 	pb "github.com/duchm1606/ducklingdb/internal/proto"
 	"github.com/duchm1606/ducklingdb/internal/raft"
 	"github.com/duchm1606/ducklingdb/internal/rpc"
-	"github.com/duchm1606/ducklingdb/internal/sql/executor"
+	"github.com/duchm1606/ducklingdb/internal/sql/pgwire"
 	"github.com/duchm1606/ducklingdb/internal/storage"
 	"github.com/duchm1606/ducklingdb/internal/storage/lsm"
 	"github.com/duchm1606/ducklingdb/internal/util/hlc"
@@ -35,7 +36,8 @@ const (
 type NodeID int32
 
 type NodeConfig struct {
-	Addr              string
+	Addr              string // for other nodes
+	SQLAddr           string // for PostgreSQL clients; "" → they are not served
 	DataDir           string
 	JoinAddrs         []string
 	Peers             []string
@@ -59,6 +61,8 @@ type Node struct {
 	stopper      *Stopper
 	kvClient     *client.Client // reaches the leader, which may be this node
 	db           *txncoord.DB
+	sqlListener  net.Listener // nil if there is no SQLAddr
+	sqlServer    *pgwire.Server
 
 	heartbeatInterval time.Duration
 
@@ -94,6 +98,15 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		return nil, fmt.Errorf("create rpc server: %w", err)
 	}
 
+	var sqlListener net.Listener
+	if cfg.SQLAddr != "" {
+		if sqlListener, err = net.Listen("tcp", cfg.SQLAddr); err != nil {
+			srv.Stop()
+			engine.Close()
+			return nil, fmt.Errorf("listen for SQL clients: %w", err)
+		}
+	}
+
 	rpcCtx := rpc.NewContext()
 
 	var nodeID NodeID
@@ -103,6 +116,9 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	} else {
 		state, err := InitNode(engine, rpcCtx, cfg.JoinAddrs)
 		if err != nil {
+			if sqlListener != nil {
+				sqlListener.Close()
+			}
 			srv.Stop()
 			engine.Close()
 			return nil, fmt.Errorf("init node: %w", err)
@@ -152,6 +168,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		addrToNodeID:       make(map[string]uint64),
 		peerAddrs:          cfg.Peers,
 		peerResolveTimeout: defaultPeerResolveTimeout,
+		sqlListener:        sqlListener,
 	}
 
 	n.kvClient = client.New(append([]string{srv.Addr()}, cfg.Peers...)...)
@@ -200,6 +217,9 @@ func (n *Node) Start() {
 	n.gossip.AddInfo(gossip.MakeNodeDescKey(int32(n.id)), descBytes, 0)
 
 	n.startRaftReplica()
+	if n.sqlListener != nil {
+		n.sqlServer = pgwire.Serve(n.sqlListener, n.db)
+	}
 }
 
 // startRaftReplica brings up this node's Replica.
@@ -356,6 +376,11 @@ func (n *Node) measurePeerOffsets() {
 }
 
 func (n *Node) Stop() {
+	if n.sqlServer != nil {
+		n.sqlServer.Close()
+	} else if n.sqlListener != nil {
+		n.sqlListener.Close()
+	}
 	n.db.Close()
 	n.kvClient.Close()
 	// Order matters. Background workers go first, because one of them creates
@@ -404,10 +429,13 @@ func (n *Node) nodeAddress(id uint64) string {
 	}
 	return ""
 }
-func (n *Node) Descriptor() *pb.NodeDescriptor        { return n.desc }
-func (n *Node) Engine() storage.Engine                { return n.engine }
-func (n *Node) Clock() *hlc.Clock                     { return n.clock }
-func (n *Node) RPCAddr() string                       { return n.rpcServer.Addr() }
+func (n *Node) Descriptor() *pb.NodeDescriptor { return n.desc }
+func (n *Node) Engine() storage.Engine         { return n.engine }
+func (n *Node) Clock() *hlc.Clock              { return n.clock }
+func (n *Node) RPCAddr() string                { return n.rpcServer.Addr() }
+
+// SQLAddr returns the address that PostgreSQL clients can connect to.
+func (n *Node) SQLAddr() string                       { return n.sqlListener.Addr().String() }
 func (n *Node) RPCContext() *rpc.Context              { return n.rpcContext }
 func (n *Node) Gossip() *gossip.Gossip                { return n.gossip }
 func (n *Node) Liveness() *liveness.NodeLiveness      { return n.liveness }
@@ -435,9 +463,7 @@ func (s *nodeServer) Heartbeat(ctx context.Context, req *pb.PingRequest) (*pb.Pi
 // seconds of a cluster's life, only to be overwritten by the Raft log later.
 //
 // It is a gRPC codes.Unavailable status — the standard "transient, retry later"
-// signal — and both Batch and ExecSQL return it that way. Previously Batch
-// surfaced it as a transport error while ExecSQL folded it in-band into
-// SQLResponse.Error; that split is unified here (S7).
+// signal.
 var errReplicaNotReady = status.Error(codes.Unavailable, "raft replica not ready on this node")
 
 // redirect points the client to the leader. It leaves the address empty if this
@@ -488,51 +514,5 @@ func (s *nodeServer) AllocateNodeID(_ context.Context, _ *pb.AllocateNodeIDReque
 	return &pb.AllocateNodeIDResponse{
 		NodeId:    int32(id),
 		ClusterId: s.clusterID[:],
-	}, nil
-}
-
-func (s *nodeServer) ExecSQL(ctx context.Context, req *pb.SQLRequest) (*pb.SQLResponse, error) {
-	r := s.node.getReplica()
-	if r == nil {
-		// No silent fall-back to a direct engine write: that accepted
-		// unreplicated data while the Raft group was still forming. Surfaced as
-		// a transport error (codes.Unavailable), the same way Batch does.
-		return nil, errReplicaNotReady
-	}
-	// Every statement reads: a SELECT its rows, a write the table's schema.
-	if err := r.ReadBarrier(ctx); err != nil {
-		if errors.Is(err, kvserver.ErrNotLeader) {
-			return &pb.SQLResponse{NotLeader: s.redirect(r)}, nil
-		}
-		return nil, unavailable(err)
-	}
-	// Use the RPC's context, not the executor's: when the client gives up on a
-	// write that cannot reach a quorum, the server should stop waiting too.
-	sender := func(_ context.Context, batch *pb.BatchRequest) (*pb.BatchResponse, error) {
-		resp, err := r.Send(ctx, batch)
-		if err == nil && resp.Error != nil {
-			err = errors.New(resp.Error.Message)
-		}
-		return resp, err
-	}
-	exec := executor.NewWithSender(s.node.engine, s.node.clock, sender)
-
-	result, err := exec.Execute(req.Sql)
-	if err != nil {
-		// Leadership lost mid-execution (rare race): same typed redirect as the
-		// entry gate, not a bare string.
-		if errors.Is(err, kvserver.ErrNotLeader) {
-			return &pb.SQLResponse{NotLeader: s.redirect(r)}, nil
-		}
-		return &pb.SQLResponse{Error: err.Error()}, nil
-	}
-	rows := make([]*pb.SQLRow, len(result.Rows))
-	for i, row := range result.Rows {
-		rows[i] = &pb.SQLRow{Values: row}
-	}
-	return &pb.SQLResponse{
-		Columns: result.Columns,
-		Rows:    rows,
-		Message: result.Message,
 	}, nil
 }

@@ -1509,7 +1509,7 @@ type BatchResponse struct {
 	Responses []*ResponseUnion       `protobuf:"bytes,1,rep,name=responses,proto3" json:"responses,omitempty"`
 	Error     *Error                 `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
 	// Set (with responses empty) when this node is not the leader. The client
-	// should redirect to leader_address. Same shape is returned by ExecSQL.
+	// should redirect to leader_address.
 	NotLeader *NotLeaderError `protobuf:"bytes,3,opt,name=not_leader,json=notLeader,proto3" json:"not_leader,omitempty"`
 	// Where the writes were placed, which may be above what was asked for.
 	WriteTimestamp *Timestamp `protobuf:"bytes,4,opt,name=write_timestamp,json=writeTimestamp,proto3" json:"write_timestamp,omitempty"`

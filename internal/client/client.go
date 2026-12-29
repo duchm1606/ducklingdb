@@ -60,45 +60,28 @@ func New(addrs ...string) *Client {
 // Close releases pooled connections.
 func (c *Client) Close() { c.rpcCtx.Close() }
 
-// ExecSQL runs sql, following leader redirects. The returned SQLResponse never
-// has NotLeader set — a redirect is followed, not surfaced.
-func (c *Client) ExecSQL(ctx context.Context, sql string) (*pb.SQLResponse, error) {
-	return call(ctx, c, func(node pb.InternalClient) (*pb.SQLResponse, error) {
-		return node.ExecSQL(ctx, &pb.SQLRequest{Sql: sql})
-	})
-}
-
 // Batch runs a KV batch, following leader redirects. The returned BatchResponse
 // never has NotLeader set.
 func (c *Client) Batch(ctx context.Context, req *pb.BatchRequest) (*pb.BatchResponse, error) {
-	return call(ctx, c, func(node pb.InternalClient) (*pb.BatchResponse, error) {
-		return node.Batch(ctx, req)
-	})
-}
-
-// call sends a request to the leader, wherever that turns out to be.
-func call[R interface{ GetNotLeader() *pb.NotLeaderError }](
-	ctx context.Context, c *Client, send func(pb.InternalClient) (R, error)) (R, error) {
-	var none R
 	for range maxRedirects {
 		addr := c.currentAddr()
 		conn, err := c.rpcCtx.GRPCDialNode(addr)
 		if err != nil {
-			return none, err
+			return nil, err
 		}
-		resp, err := send(pb.NewInternalClient(conn))
+		resp, err := pb.NewInternalClient(conn).Batch(ctx, req)
 		if err != nil {
 			c.leaveUnreachable(addr, err)
-			return none, err
+			return nil, err
 		}
-		if resp.GetNotLeader() == nil {
+		if resp.NotLeader == nil {
 			return resp, nil
 		}
-		if err := c.followRedirect(ctx, addr, resp.GetNotLeader()); err != nil {
-			return none, err
+		if err := c.followRedirect(ctx, addr, resp.NotLeader); err != nil {
+			return nil, err
 		}
 	}
-	return none, ErrTooManyRedirects
+	return nil, ErrTooManyRedirects
 }
 
 func (c *Client) currentAddr() string {

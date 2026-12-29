@@ -164,7 +164,7 @@ message BatchResponse {
   repeated ResponseUnion responses = 1;
   Error error = 2;
   // Set (with responses empty) when this node is not the leader. The client
-  // should redirect to leader_address. Same shape is returned by ExecSQL.
+  // should redirect to leader_address.
   NotLeaderError not_leader = 3;
   // Where the writes were placed, which may be above what was asked for.
   Timestamp write_timestamp = 4;

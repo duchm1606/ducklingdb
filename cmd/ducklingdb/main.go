@@ -1,25 +1,22 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/duchm1606/ducklingdb/internal/client"
 	"github.com/duchm1606/ducklingdb/internal/gossip"
 	pb "github.com/duchm1606/ducklingdb/internal/proto"
 	"github.com/duchm1606/ducklingdb/internal/rpc"
 	"github.com/duchm1606/ducklingdb/internal/server"
-	"github.com/duchm1606/ducklingdb/internal/sql/executor"
-	"github.com/duchm1606/ducklingdb/internal/storage/lsm"
-	"github.com/duchm1606/ducklingdb/internal/util/hlc"
 )
 
 func main() {
@@ -44,7 +41,8 @@ func main() {
 
 func runStart(args []string) {
 	fs := flag.NewFlagSet("start", flag.ExitOnError)
-	addr := fs.String("addr", ":26257", "gRPC listen address")
+	addr := fs.String("addr", ":26257", "address to listen on for other nodes")
+	sqlAddr := fs.String("sql-addr", "", "address to listen on for PostgreSQL clients (default: 100 ports above --addr)")
 	dataDir := fs.String("data", "", "data directory (required)")
 	joinStr := fs.String("join", "", "comma-separated seed addresses to join an existing cluster")
 	peersStr := fs.String("peers", "", "comma-separated list of ALL cluster addresses (including self) for Raft")
@@ -55,11 +53,19 @@ func runStart(args []string) {
 		log.Fatal("--data is required")
 	}
 
+	if *sqlAddr == "" {
+		var err error
+		if *sqlAddr, err = defaultSQLAddr(*addr); err != nil {
+			log.Fatalf("--addr: %v", err)
+		}
+	}
+
 	joinAddrs := parseAddrs(*joinStr)
 	peerAddrs := parseAddrs(*peersStr)
 
 	n, err := server.NewNode(server.NodeConfig{
 		Addr:      *addr,
+		SQLAddr:   *sqlAddr,
 		DataDir:   *dataDir,
 		JoinAddrs: joinAddrs,
 		Peers:     peerAddrs,
@@ -84,6 +90,7 @@ func runStart(args []string) {
 	clusterID := n.ClusterID()
 	log.Printf("DucklingDB node %d started", n.NodeID())
 	log.Printf("  listen:   %s", n.RPCAddr())
+	log.Printf("  sql:      %s", n.SQLAddr())
 	log.Printf("  cluster:  %x", clusterID)
 	log.Printf("  data dir: %s", *dataDir)
 	if len(joinAddrs) == 0 {
@@ -116,6 +123,22 @@ func runStart(args []string) {
 	log.Printf("shutting down node %d…", n.NodeID())
 	n.Stop()
 	log.Printf("node %d stopped", n.NodeID())
+}
+
+// defaultSQLAddr returns the address 100 ports above addr.
+func defaultSQLAddr(addr string) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", err
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return "", err
+	}
+	if n > 0 { // 0 means any free port
+		n += 100
+	}
+	return net.JoinHostPort(host, strconv.FormatUint(n, 10)), nil
 }
 
 // parseAddrs splits a comma-separated address list. ":26257" means localhost.
@@ -166,157 +189,4 @@ func runStatus(args []string) {
 	fmt.Printf("server_time: wall=%d logical=%d\n",
 		resp.ServerTime.WallTime, resp.ServerTime.Logical)
 	fmt.Printf("addr:        %s\n", *addr)
-}
-
-// ── repl ─────────────────────────────────────────────────────────────────────
-
-func runRepl(args []string) {
-	fs := flag.NewFlagSet("repl", flag.ExitOnError)
-	dataDir := fs.String("data", "", "data directory (local engine mode)")
-	addr := fs.String("addr", "", "comma-separated node addresses to connect to via gRPC (remote mode)")
-	fs.Parse(args)
-
-	if *addr != "" {
-		runReplRemote(*addr)
-		return
-	}
-
-	if *dataDir == "" {
-		fmt.Fprintf(os.Stderr, "error: --data or --addr is required\n")
-		os.Exit(1)
-	}
-
-	engine, err := lsm.OpenLSM(lsm.LSMOptions{Dir: *dataDir})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: open engine: %v\n", err)
-		os.Exit(1)
-	}
-	defer engine.Close()
-
-	clock := hlc.NewClock(hlc.SystemWallClock(), 500*time.Millisecond)
-	exec := executor.New(engine, clock)
-
-	scanner := bufio.NewScanner(os.Stdin)
-	for {
-		fmt.Fprint(os.Stdout, "duck> ")
-		if !scanner.Scan() {
-			break
-		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		if line == `\q` || line == `\quit` {
-			break
-		}
-		res, err := exec.Execute(line)
-		if err != nil {
-			fmt.Fprintf(os.Stdout, "ERROR: %v\n", err)
-			continue
-		}
-		if len(res.Columns) > 0 {
-			printTable(res)
-		} else {
-			fmt.Fprintln(os.Stdout, res.Message)
-		}
-	}
-}
-
-func runReplRemote(addrList string) {
-	addrs := parseAddrs(addrList)
-	if len(addrs) == 0 {
-		log.Fatal("--addr is empty")
-	}
-	// Use the redirect-following client: if the node is a follower, ExecSQL is
-	// transparently retried against the leader named in its NotLeaderError.
-	cli := client.New(addrs...)
-	defer cli.Close()
-
-	fmt.Printf("Connected to %s\n", strings.Join(addrs, ", "))
-	scanner := bufio.NewScanner(os.Stdin)
-	for {
-		fmt.Fprint(os.Stdout, "duck> ")
-		if !scanner.Scan() {
-			break
-		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		if line == `\q` || line == `\quit` {
-			break
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		resp, err := cli.ExecSQL(ctx, line)
-		cancel()
-		if err != nil {
-			fmt.Fprintf(os.Stdout, "ERROR: %v\n", err)
-			continue
-		}
-		if resp.Error != "" {
-			fmt.Fprintf(os.Stdout, "ERROR: %s\n", resp.Error)
-			continue
-		}
-		if len(resp.Columns) > 0 {
-			// Convert to executor.Result for display.
-			rows := make([][]string, len(resp.Rows))
-			for i, r := range resp.Rows {
-				rows[i] = r.Values
-			}
-			printTable(&executor.Result{
-				Columns: resp.Columns,
-				Rows:    rows,
-				Message: resp.Message,
-			})
-		} else {
-			fmt.Fprintln(os.Stdout, resp.Message)
-		}
-	}
-}
-
-// printTable renders a Result with column headers as an ASCII table.
-func printTable(res *executor.Result) {
-	// Compute column widths — at least the header width.
-	widths := make([]int, len(res.Columns))
-	for i, col := range res.Columns {
-		widths[i] = len(col)
-	}
-	for _, row := range res.Rows {
-		for i, val := range row {
-			if len(val) > widths[i] {
-				widths[i] = len(val)
-			}
-		}
-	}
-
-	// Header row.
-	printRow(res.Columns, widths)
-
-	// Separator.
-	parts := make([]string, len(widths))
-	for i, w := range widths {
-		parts[i] = strings.Repeat("-", w+2)
-	}
-	fmt.Fprintln(os.Stdout, strings.Join(parts, "+"))
-
-	// Data rows.
-	for _, row := range res.Rows {
-		printRow(row, widths)
-	}
-
-	// Row count.
-	n := len(res.Rows)
-	if n == 1 {
-		fmt.Fprintln(os.Stdout, "(1 row)")
-	} else {
-		fmt.Fprintf(os.Stdout, "(%d rows)\n", n)
-	}
-}
-
-func printRow(vals []string, widths []int) {
-	parts := make([]string, len(vals))
-	for i, v := range vals {
-		parts[i] = fmt.Sprintf(" %-*s ", widths[i], v)
-	}
-	fmt.Fprintln(os.Stdout, strings.Join(parts, "|"))
 }

@@ -2,15 +2,17 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/duchm1606/ducklingdb/internal/client"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // process is one ducklingdb server, run as a real OS process so that it can be
@@ -51,16 +53,20 @@ func TestClusterSurvivesKillingEveryNode(t *testing.T) {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 
-	addrs := make([]string, 3)
-	for i := range addrs {
+	free, listeners := make([]string, 6), make([]net.Listener, 6)
+	for i := range free {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		addrs[i] = l.Addr().String()
+		free[i] = l.Addr().String()
+		listeners[i] = l
+	}
+	for _, l := range listeners { // not earlier, lest a port is handed out twice
 		l.Close()
 	}
-	peers := addrs[0] + "," + addrs[1] + "," + addrs[2]
+	addrs, sqlAddrs := free[:3], free[3:]
+	peers := strings.Join(addrs, ",")
 
 	nodes := make([]*process, 3)
 	for i := range nodes {
@@ -68,7 +74,7 @@ func TestClusterSurvivesKillingEveryNode(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		args := []string{bin, "start", "--addr", addrs[i], "--data", filepath.Join(dir, fmt.Sprintf("data%d", i+1)), "--peers", peers}
+		args := []string{bin, "start", "--addr", addrs[i], "--sql-addr", sqlAddrs[i], "--data", filepath.Join(dir, fmt.Sprintf("data%d", i+1)), "--peers", peers}
 		if i > 0 {
 			args = append(args, "--join", addrs[0])
 		}
@@ -85,9 +91,8 @@ func TestClusterSurvivesKillingEveryNode(t *testing.T) {
 		waitForPort(t, addrs[i])
 	}
 
-	cli := client.New(addrs...)
-	defer cli.Close()
-	mustExec(t, cli, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+	cli := "postgres://test@" + strings.Join(sqlAddrs, ",") + "/test?sslmode=disable&connect_timeout=2"
+	mustExec(t, cli, "CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY, v TEXT)")
 	rows := 0
 	insert := func(n int) {
 		for range n {
@@ -120,28 +125,41 @@ func waitForPort(t *testing.T, addr string) {
 	t.Fatalf("nothing is listening on %s", addr)
 }
 
-// mustExec runs sql until the cluster accepts it. Every statement in this test
-// is safe to repeat.
-func mustExec(t *testing.T, cli *client.Client, sql string) [][]string {
+// mustExec runs sql on the first node that answers until the cluster accepts it.
+func mustExec(t *testing.T, cli, sql string) [][][]byte {
 	t.Helper()
-	var last string
+	var last error
 	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		resp, err := cli.ExecSQL(ctx, sql)
-		cancel()
-		if err != nil {
-			last = err.Error()
-			continue
+		rows, err := execOnce(cli, sql)
+		if err == nil {
+			return rows
 		}
-		if resp.Error != "" {
-			t.Fatalf("%s: %s", sql, resp.Error)
+		var sqlErr *pgconn.PgError
+		if errors.As(err, &sqlErr) {
+			if last != nil && sqlErr.Code == "23505" {
+				return nil // an earlier attempt succeeded, but its answer was lost
+			}
+			if sqlErr.Code != "40003" && sqlErr.Code != "57014" {
+				t.Fatalf("%s: %v", sql, err)
+			}
 		}
-		rows := make([][]string, len(resp.Rows))
-		for i, r := range resp.Rows {
-			rows[i] = r.Values
-		}
-		return rows
+		last = err
 	}
-	t.Fatalf("%s: never accepted: %s", sql, last)
+	t.Fatalf("%s: never accepted: %v", sql, last)
 	return nil
+}
+
+func execOnce(cli, sql string) ([][][]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := pgconn.Connect(ctx, cli)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close(ctx)
+	results, err := conn.Exec(ctx, sql).ReadAll()
+	if err != nil {
+		return nil, err
+	}
+	return results[0].Rows, nil
 }

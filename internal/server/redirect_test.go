@@ -49,55 +49,25 @@ func readBatch(key []byte) *pb.BatchRequest {
 	}
 }
 
-// TestNotLeaderErrorShapeIsIdenticalOnBothPaths drives the same not-the-leader
-// condition through Batch and through ExecSQL on a follower and asserts both
-// return the SAME typed NotLeaderError with the same fields. Before S7 one path
-// returned a bare "not the leader" string (no identity) and the other a
-// formatted string (an ID but no address); neither was machine-readable and
-// they disagreed.
-func TestNotLeaderErrorShapeIsIdenticalOnBothPaths(t *testing.T) {
+func TestFollowerNamesTheLeader(t *testing.T) {
 	nodes := startPeersCluster(t, 3)
 	leader := waitForClusterLeader(t, nodes, 10*time.Second)
 	follower := followerOf(t, nodes, leader)
 
-	fc := dialNode(t, follower.RPCAddr())
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	batchResp, err := fc.Batch(ctx, readBatch([]byte("shape-key")))
+	resp, err := dialNode(t, follower.RPCAddr()).Batch(ctx, readBatch([]byte("k")))
 	if err != nil {
 		t.Fatalf("Batch to follower: %v", err)
 	}
-	sqlResp, err := fc.ExecSQL(ctx, &pb.SQLRequest{Sql: "SELECT v FROM t"})
-	if err != nil {
-		t.Fatalf("ExecSQL to follower: %v", err)
-	}
-
-	bnl, snl := batchResp.GetNotLeader(), sqlResp.GetNotLeader()
-	if bnl == nil {
-		t.Fatal("Batch on a follower must return a NotLeader redirect, got none")
-	}
-	if snl == nil {
-		t.Fatal("ExecSQL on a follower must return a NotLeader redirect, got none")
-	}
-	if bnl.GetLeaderNodeId() != snl.GetLeaderNodeId() || bnl.GetLeaderAddress() != snl.GetLeaderAddress() {
-		t.Fatalf("Batch and ExecSQL disagree on the NotLeader shape:\n  Batch  =%+v\n  ExecSQL=%+v", bnl, snl)
-	}
-	if bnl.GetLeaderNodeId() != uint64(leader.NodeID()) {
-		t.Fatalf("NotLeader names node %d, want the actual leader %d", bnl.GetLeaderNodeId(), leader.NodeID())
-	}
-	if bnl.GetLeaderAddress() != leader.RPCAddr() {
-		t.Fatalf("NotLeader address %q is not the leader's dialable address %q",
-			bnl.GetLeaderAddress(), leader.RPCAddr())
+	nl := resp.GetNotLeader()
+	if nl.GetLeaderNodeId() != uint64(leader.NodeID()) || nl.GetLeaderAddress() != leader.RPCAddr() {
+		t.Fatalf("the follower refers to %+v, want node %d at %s", nl, leader.NodeID(), leader.RPCAddr())
 	}
 }
 
-// TestReplicaNotReadyIsUnavailableOnBothPaths pins the other half of the S7
-// error unification: while the Raft group is still forming (getReplica() nil),
-// Batch and ExecSQL both report it as a codes.Unavailable transport status.
-// Before S7, Batch returned a transport error while ExecSQL folded it in-band
-// into SQLResponse.Error — the same condition in two shapes.
-func TestReplicaNotReadyIsUnavailableOnBothPaths(t *testing.T) {
+// While the Raft group is still forming, clients are told to come back later.
+func TestReplicaNotReadyIsUnavailable(t *testing.T) {
 	// A peer that never appears in gossip keeps the group perpetually forming,
 	// so this node's replica stays nil.
 	self := freeAddr(t)
@@ -113,21 +83,10 @@ func TestReplicaNotReadyIsUnavailableOnBothPaths(t *testing.T) {
 	n.Start()
 	t.Cleanup(n.Stop)
 
-	if n.getReplica() != nil {
-		t.Fatal("precondition: replica must not be ready with an unresolvable peer")
-	}
-
-	c := dialNode(t, n.RPCAddr())
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-
-	_, berr := c.Batch(ctx, readBatch([]byte("k")))
-	_, serr := c.ExecSQL(ctx, &pb.SQLRequest{Sql: "SELECT 1"})
-	if status.Code(berr) != codes.Unavailable {
-		t.Fatalf("Batch not-ready: got %v (code %v), want codes.Unavailable", berr, status.Code(berr))
-	}
-	if status.Code(serr) != codes.Unavailable {
-		t.Fatalf("ExecSQL not-ready: got %v (code %v), want codes.Unavailable", serr, status.Code(serr))
+	if _, err := dialNode(t, n.RPCAddr()).Batch(ctx, readBatch([]byte("k"))); status.Code(err) != codes.Unavailable {
+		t.Fatalf("got %v, want codes.Unavailable", err)
 	}
 }
 
