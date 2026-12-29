@@ -389,17 +389,21 @@ The first two need ranges. Until then `TestTransfersKeepTheirSumWhileLeadersGoDo
 | M6.9 | **DDL execution** | `CREATE TABLE` → write schema records + allocate table ID. `DROP TABLE` → delete schema + data key range. | `internal/sql/exec` |
 | M6.10 | **pgwire protocol (basic)** | Accept connections using the PostgreSQL wire protocol. Support simple query mode (text SQL in, row results out). Enough for `psql` to connect and run queries. | `internal/sql/pgwire` |
 
+> **As built (2026-12-29).** M6.1–3 come from the `postgresql-parser` dependency instead of the packages named above. Plan nodes also cover `DISTINCT`, `HAVING` and outer joins. There are no secondary indexes, hence no index encoding, and a row is one key-value pair without column families. What is missing is an error, never ignored; the README lists it.
+
 #### Dependencies
 - **M1–M5** — the entire KV stack must be functional. SQL translates to KV operations.
 
 #### Verification
-- [ ] `CREATE TABLE users (id INT PRIMARY KEY, name TEXT, email TEXT)` → correct schema records in KV store
-- [ ] `INSERT INTO users VALUES (1, 'Alice', 'alice@example.com')` → correct KV pairs written
-- [ ] `SELECT * FROM users WHERE id = 1` → returns the inserted row
-- [ ] `SELECT name FROM users WHERE id > 0 ORDER BY name LIMIT 10` → correct filtered, sorted, limited result
-- [ ] `BEGIN; INSERT ...; INSERT ...; COMMIT;` → both inserts are atomic
-- [ ] Connect with `psql` → run queries → get results
-- [ ] `go test ./internal/sql/...` — all pass
+- [x] `CREATE TABLE users (id INT PRIMARY KEY, name TEXT, email TEXT)` → correct schema records in KV store
+- [x] `INSERT INTO users VALUES (1, 'Alice', 'alice@example.com')` → correct KV pairs written
+- [x] `SELECT * FROM users WHERE id = 1` → returns the inserted row
+- [x] `SELECT name FROM users WHERE id > 0 ORDER BY name LIMIT 10` → correct filtered, sorted, limited result
+- [x] `BEGIN; INSERT ...; INSERT ...; COMMIT;` → both inserts are atomic
+- [x] Connect with `psql` → run queries → get results
+- [x] `go test ./internal/sql/...` — all pass
+
+All of them are part of the tests in `internal/sql/pgwire`. The expected results of the queries in its `testdata` were produced by PostgreSQL 17, except where the two are meant to differ.
 
 ---
 
@@ -425,7 +429,7 @@ A snapshot of what stands between the current code and a "complete cluster" per 
 | G3 | **Ranges: descriptors, meta1/meta2, splits/merges, leases** | M5+ per Scope Boundaries; see scope note below | Still open and accurately described. Zero `RangeDescriptor`/`RangeID` code; the keyspace is one Raft group. One forward-looking hook exists: `RaftMessage.range_id` is defined in `internal/proto/raft.proto` but **is never read or written by any Go code**. (The `meta1`/`meta2` grep hits in `internal/storage/lsm/metadata.go:14` are LSM manifest slots — unrelated to range metadata) |
 | G4 | **Distributed transactions: TxnCoordSender, heartbeating, latch manager, lock table** | M5 | **Closed 2026-12-29** for a single range. What spans ranges (M5.3 anchor range, M5.4) waits for G3 |
 | G5 | **Up-replication + rebalancer** (M5.10) | M5 | Still open, accurate. Liveness detects a dead node (`internal/kv/kvserver/liveness/`), nothing re-replicates |
-| G6 | **SQL completeness + pgwire** (M6) | M6 | Still open, accurate as written |
+| G6 | **SQL completeness + pgwire** (M6) | M6 | **Closed 2026-12-29** |
 
 ### New gaps found in the 2026-09-05 pass
 

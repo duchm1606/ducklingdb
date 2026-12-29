@@ -11,7 +11,7 @@ CockroachDB is a masterclass in distributed systems design — MVCC, Raft consen
 ```
  SQL Client (pgwire)
         │
- SQL Layer (parser → executor)
+ SQL Layer (parser → planner → plan nodes)
         │
  Distributed KV (TxnCoordSender)
         │
@@ -33,28 +33,49 @@ make build
 
 ## Running
 
-### SQL REPL
-
-Open an interactive SQL prompt against a local data directory:
+### A single node
 
 ```bash
-./bin/ducklingdb repl --data /tmp/duck1
+./bin/ducklingdb start --addr :26257 --data /tmp/duck1
+```
+
+Clients use the PostgreSQL protocol, by default 100 ports above `--addr` (see `--sql-addr`):
+
+```bash
+psql "host=localhost port=26357"
 ```
 
 ```
-duck> CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
-OK
-duck> INSERT INTO users VALUES (1, 'alice');
-INSERT 1
-duck> SELECT * FROM users;
- id | name
-----+-------
-  1 | alice
-(1 row)
-duck> \q
+=> CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
+CREATE TABLE
+=> INSERT INTO users VALUES (1, 'alice'), (2, 'bob');
+INSERT 0 2
+=> BEGIN;
+BEGIN
+=> UPDATE users SET name = upper(name) WHERE id = 1;
+UPDATE 1
+=> COMMIT;
+COMMIT
+=> SELECT name, length(name) FROM users ORDER BY name LIMIT 10;
+ name  | length
+-------+--------
+ ALICE |      5
+ bob   |      3
+(2 rows)
 ```
 
-Supported statements: `CREATE TABLE`, `INSERT`, `SELECT` (full scan + `WHERE pk = val`), `UPDATE`, `DELETE`. Each statement auto-commits. Type `\q` or `\quit` to exit.
+Without `psql`, use the built-in prompt: `./bin/ducklingdb repl --addr :26357`, or `repl --data /tmp/duck1` to open a data directory that no node is serving. Each statement ends with a `;`, and `\q` leaves.
+
+There is no authentication and no encryption. Whoever can reach the ports has full access.
+
+### SQL
+
+- `CREATE TABLE [IF NOT EXISTS]`, `DROP TABLE [IF EXISTS]`, `SHOW TABLES`. Every table needs a `PRIMARY KEY`, of one or more `INT` or `TEXT` columns. Other column types are `FLOAT`, `BOOL` and `VARCHAR(n)`, and columns can be `NOT NULL`.
+- `SELECT` with expressions, `WHERE`, `JOIN` (inner, left, right, full, cross), `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, `OFFSET` and subqueries in `FROM`. Conditions on a prefix of the primary key narrow down what is read.
+- `INSERT` (also from a `SELECT`), `UPDATE`, `DELETE`.
+- `BEGIN`, `COMMIT`, `ROLLBACK`. All transactions are serializable. A statement outside of `BEGIN` is repeated by itself after a conflict. In a transaction you have opened, a conflict is the error `40001`, and it is up to you to start over.
+
+Everything else is an error, never silently ignored: secondary indexes, `UNIQUE`, `DEFAULT`, `CHECK`, foreign keys, `ALTER TABLE`, `RETURNING`, `ON CONFLICT`, `UNION`, `WITH`, window functions, subqueries in expressions, dates and decimals. Prepared statements and parameters are missing, too. Most drivers use them by default but have a setting for the "simple query protocol".
 
 ### Multi-node cluster (gossip + Raft)
 
@@ -101,22 +122,21 @@ Within a few seconds you'll see gossip log lines in each terminal as nodes excha
 ./bin/ducklingdb status --addr :26257
 ```
 
-**Run SQL against the cluster** (separate terminal):
+**Run SQL against the cluster** (separate terminal), through any node:
 
 ```bash
-./bin/ducklingdb repl --addr :26258
+psql "host=localhost port=26358"
 ```
 
-Writes are replicated through Raft, so a table created via one node is readable
-through any other. Reads and writes are served by the Raft leader; a REPL
-pointed at a follower follows the redirect automatically. Give it several
-addresses (`--addr :26257,:26258,:26259`) and it also survives losing the node
-it started from.
+Every node accepts SQL and coordinates the transactions of its clients; the data is
+replicated through Raft and served by the leader. If the node you are connected to
+goes down, connect to another one. `psql` does that by itself when it is given several:
+`host=localhost,localhost,localhost port=26357,26358,26359`.
 
 Any two of the three nodes are enough to keep serving, including after a full
 restart.
 
-> Note: the cluster runs a single Raft group over the whole keyspace — range splits are M5 work. Replicated transactions exist in the KV layer (`internal/kv/txncoord`), but SQL statements do not use them yet: two concurrent `UPDATE`s of a row can lose one of them. See `docs/M5_M6_ROADMAP.md`.
+> Note: the cluster runs a single Raft group over the whole keyspace — range splits are M5 work. See `docs/M5_M6_ROADMAP.md`.
 
 ## Milestones
 
@@ -127,7 +147,7 @@ restart.
 | M3  | gRPC Networking + Gossip Protocol + SQL REPL | Done    |
 | M4  | Raft Consensus (single group) + Snapshots    | Done    |
 | M5  | Replicated Transactions + Ranges             | Transactions done, ranges planned |
-| M6  | pgwire (psql compatibility)                  | Planned |
+| M6  | SQL Layer + pgwire (psql compatibility)      | Done    |
 
 ## Acknowledgements
 
