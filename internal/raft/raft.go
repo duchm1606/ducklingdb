@@ -485,9 +485,10 @@ func (rn *RawNode) Step(m Message) error {
 		case m.Type == MsgPreVoteResp && !m.Reject:
 			// Granted pre-vote at our probe term; adopt on quorum win, not here.
 		default:
-			lead := m.From
-			if m.Type == MsgVote {
-				lead = none
+			lead := none
+			switch m.Type {
+			case MsgApp, MsgHeartbeat, MsgSnap: // only a leader sends these
+				lead = m.From
 			}
 			rn.becomeFollower(m.Term, lead)
 		}
@@ -662,22 +663,25 @@ func (rn *RawNode) Step(m Message) error {
 	return nil
 }
 
-// Propose appends a command to the leader's log and returns its position. The
-// command is committed if and only if the entry eventually committed at index
-// carries the same term; another term there means a later leader overwrote it.
-func (rn *RawNode) Propose(data []byte) (index, term uint64, err error) {
+// Propose appends commands to the leader's log and returns the position of the
+// first; the others follow it. A command is committed if and only if the entry
+// eventually committed at its index carries the same term; another term there
+// means a later leader overwrote it.
+//
+// Proposing several at once saves messages, and disk writes on every node.
+func (rn *RawNode) Propose(commands ...[]byte) (index, term uint64, err error) {
 	if rn.state != StateLeader {
 		return 0, 0, ErrNotLeader
 	}
-	if err := rn.Step(Message{
-		Type:    MsgProp,
-		From:    rn.id,
-		To:      rn.id,
-		Entries: []Entry{{Data: data}},
-	}); err != nil {
+	entries := make([]Entry, len(commands))
+	for i, data := range commands {
+		entries[i].Data = data
+	}
+	index = rn.log.lastIndex() + 1
+	if err := rn.Step(Message{Type: MsgProp, From: rn.id, To: rn.id, Entries: entries}); err != nil {
 		return 0, 0, err
 	}
-	return rn.log.lastIndex(), rn.term, nil
+	return index, rn.term, nil
 }
 
 // ReadIndex starts a linearizable read (Raft §6.4). It returns a sequence number
@@ -723,6 +727,9 @@ func (rn *RawNode) confirmReads() {
 
 // Lead returns the current known leader ID (0 = unknown).
 func (rn *RawNode) Lead() uint64 { return rn.leadID }
+
+// Term returns the current term.
+func (rn *RawNode) Term() uint64 { return rn.term }
 
 // Applied returns the highest log index that has been applied to the state
 // machine. Used by snapshot creation to know what to capture.

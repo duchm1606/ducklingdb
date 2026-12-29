@@ -233,3 +233,27 @@ func TestFollowerRejectsConflictingEntries(t *testing.T) {
 		}
 	}
 }
+
+func TestCommandsProposedTogetherTravelTogether(t *testing.T) {
+	n := NewRawNode(1, []uint64{1, 2, 3}, newMemStorage())
+	n.becomeCandidate()
+	n.becomeLeader()
+	n.Advance(n.Ready())
+
+	first, term, err := n.Propose([]byte("a"), []byte("b"), []byte("c"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rd := n.Ready()
+	if len(rd.Entries) != 3 {
+		t.Fatalf("%d new entries, want 3", len(rd.Entries))
+	}
+	for i, want := range []string{"a", "b", "c"} {
+		if e := rd.Entries[i]; e.Index != first+uint64(i) || e.Term != term || string(e.Data) != want {
+			t.Errorf("entry %d is %q at index %d in term %d, want %q at %d in %d", i, e.Data, e.Index, e.Term, want, first+uint64(i), term)
+		}
+	}
+	if len(rd.Messages) != 2 {
+		t.Errorf("%d messages were sent, want one to each peer", len(rd.Messages))
+	}
+}

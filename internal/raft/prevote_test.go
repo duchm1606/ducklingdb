@@ -247,3 +247,21 @@ func TestPreVoteProbeDoesNotBumpTerm(t *testing.T) {
 		t.Fatalf("a PreVote probe knocked the leader out of StateLeader (state=%d)", n.state)
 	}
 }
+
+// Clients are sent to whoever a node takes for the leader. Being turned down by
+// somebody with a higher term says nothing about who that is.
+func TestOnlyALeadersMessagesNameTheLeader(t *testing.T) {
+	for _, tc := range []struct {
+		msg  MessageType
+		lead uint64
+	}{
+		{MsgPreVoteResp, none}, {MsgVoteResp, none}, {MsgAppResp, none}, {MsgVote, none},
+		{MsgApp, 2}, {MsgHeartbeat, 2},
+	} {
+		n := NewRawNode(1, []uint64{1, 2, 3}, newMemStorage())
+		n.Step(Message{Type: tc.msg, From: 2, To: 1, Term: 5, Reject: true})
+		if n.Term() != 5 || n.Lead() != tc.lead {
+			t.Errorf("after message type %d at term 5: term %d, leader %d, want leader %d", tc.msg, n.Term(), n.Lead(), tc.lead)
+		}
+	}
+}
