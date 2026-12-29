@@ -132,9 +132,8 @@ func TestMVCCGet_IntentBlocks(t *testing.T) {
 
 	txn1 := TxnID{1}
 	seedMeta(t, engine, []byte("A"), MVCCMetadata{
-		Timestamp:    ts(20, 0),
-		Txn:          &txn1,
-		TxnTimestamp: ts(20, 0),
+		Timestamp: ts(20, 0),
+		Txn:       &TxnMeta{ID: txn1},
 	})
 	seedVersion(t, engine, []byte("A"), ts(20, 0), []byte("intent-val"))
 	seedVersion(t, engine, []byte("A"), ts(10, 0), []byte("v1"))
@@ -153,9 +152,8 @@ func TestMVCCGet_OwnIntentAllowed(t *testing.T) {
 
 	txn1 := TxnID{1}
 	seedMeta(t, engine, []byte("A"), MVCCMetadata{
-		Timestamp:    ts(20, 0),
-		Txn:          &txn1,
-		TxnTimestamp: ts(20, 0),
+		Timestamp: ts(20, 0),
+		Txn:       &TxnMeta{ID: txn1},
 	})
 	seedVersion(t, engine, []byte("A"), ts(20, 0), []byte("my-intent"))
 
@@ -222,10 +220,10 @@ func TestMVCCPut_IntentConflict(t *testing.T) {
 	txn1 := TxnID{1}
 	txn2 := TxnID{2}
 
-	MVCCPut(engine, []byte("A"), ts(10, 0), []byte("v1"), &txn1)
+	MVCCPut(engine, []byte("A"), ts(10, 0), []byte("v1"), &TxnMeta{ID: txn1})
 
 	// Different transaction tries to write → blocked.
-	err := MVCCPut(engine, []byte("A"), ts(20, 0), []byte("v2"), &txn2)
+	err := MVCCPut(engine, []byte("A"), ts(20, 0), []byte("v2"), &TxnMeta{ID: txn2})
 	if !errors.Is(err, ErrWriteIntent) {
 		t.Fatalf("expected ErrWriteIntent, got %v", err)
 	}
@@ -237,8 +235,8 @@ func TestMVCCPut_OverwriteOwnIntent(t *testing.T) {
 
 	txn1 := TxnID{1}
 
-	MVCCPut(engine, []byte("A"), ts(10, 0), []byte("first"), &txn1)
-	MVCCPut(engine, []byte("A"), ts(10, 0), []byte("second"), &txn1)
+	MVCCPut(engine, []byte("A"), ts(10, 0), []byte("first"), &TxnMeta{ID: txn1})
+	MVCCPut(engine, []byte("A"), ts(10, 0), []byte("second"), &TxnMeta{ID: txn1})
 
 	got, err := MVCCGet(engine, []byte("A"), ts(10, 0), ReadOptions{Txn: &txn1})
 	if err != nil {
@@ -283,9 +281,9 @@ func TestMVCCDelete_IntentConflict(t *testing.T) {
 	txn1 := TxnID{1}
 	txn2 := TxnID{2}
 
-	MVCCPut(engine, []byte("A"), ts(10, 0), []byte("v1"), &txn1)
+	MVCCPut(engine, []byte("A"), ts(10, 0), []byte("v1"), &TxnMeta{ID: txn1})
 
-	err := MVCCDelete(engine, []byte("A"), ts(20, 0), &txn2)
+	err := MVCCDelete(engine, []byte("A"), ts(20, 0), &TxnMeta{ID: txn2})
 	if !errors.Is(err, ErrWriteIntent) {
 		t.Fatalf("expected ErrWriteIntent, got %v", err)
 	}
@@ -390,7 +388,7 @@ func TestMVCCScan_IntentBlocks(t *testing.T) {
 	txn2 := TxnID{2}
 
 	MVCCPut(engine, []byte("a"), ts(10, 0), []byte("va"), nil)
-	MVCCPut(engine, []byte("b"), ts(10, 0), []byte("vb"), &txn1) // intent
+	MVCCPut(engine, []byte("b"), ts(10, 0), []byte("vb"), &TxnMeta{ID: txn1}) // intent
 
 	// Scan from T2 encounters T1's intent → error
 	_, err := MVCCScan(engine, []byte("a"), []byte("z"), ts(20, 0), ReadOptions{Txn: &txn2})
@@ -426,9 +424,8 @@ func TestMVCCGet_IntentInFutureSkipped(t *testing.T) {
 
 	txn1 := TxnID{1}
 	seedMeta(t, engine, []byte("A"), MVCCMetadata{
-		Timestamp:    ts(30, 0),
-		Txn:          &txn1,
-		TxnTimestamp: ts(30, 0),
+		Timestamp: ts(30, 0),
+		Txn:       &TxnMeta{ID: txn1},
 	})
 	seedVersion(t, engine, []byte("A"), ts(30, 0), []byte("future-intent"))
 	seedVersion(t, engine, []byte("A"), ts(10, 0), []byte("committed"))

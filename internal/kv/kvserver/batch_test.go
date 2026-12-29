@@ -3,22 +3,26 @@ package kvserver
 import (
 	"context"
 	"testing"
-	"time"
 
 	pb "github.com/duchm1606/ducklingdb/internal/proto"
 	"github.com/duchm1606/ducklingdb/internal/storage/lsm"
-	"github.com/duchm1606/ducklingdb/internal/util/hlc"
 )
 
-func setup(t *testing.T) *BatchHandler {
+// batchRunner executes batches directly against an engine.
+type batchRunner struct{ eng *lsm.LSMEngine }
+
+func (b batchRunner) Batch(_ context.Context, req *pb.BatchRequest) (*pb.BatchResponse, error) {
+	return evaluate(b.eng, &pb.Command{Batch: req})
+}
+
+func setup(t *testing.T) batchRunner {
 	t.Helper()
 	engine, err := lsm.OpenLSM(lsm.LSMOptions{Dir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("OpenLSM: %v", err)
 	}
 	t.Cleanup(func() { engine.Close() })
-	clock := hlc.NewClock(hlc.NewManualClock(1000), 500*time.Millisecond)
-	return NewBatchHandler(engine, clock)
+	return batchRunner{engine}
 }
 
 func ts(wall int64, logical int32) *pb.Timestamp {

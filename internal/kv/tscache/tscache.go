@@ -1,152 +1,142 @@
-// Package tscache implements a bounded in-memory cache of the most recent
-// read timestamps per key. Writers consult the cache to decide whether their
-// write timestamp must be pushed forward to preserve the snapshots of
-// concurrent readers.
+// Package tscache remembers up to which timestamp each part of the keyspace has
+// been read.
 //
-// The cache is a safety net against a subtle anomaly: a writer that commits
-// at a timestamp older than a previously-completed read would retroactively
-// alter that read's snapshot. Recording reads in the cache lets writers push
-// forward past them, ensuring every committed snapshot stays valid.
+// A committed write must not change the result of a read that has already been
+// answered. The leader therefore looks up every write here and moves it above the
+// latest read of the same keys.
 package tscache
 
 import (
+	"bytes"
+	"slices"
+	"sort"
 	"sync"
 
+	"github.com/duchm1606/ducklingdb/internal/keys"
+	"github.com/duchm1606/ducklingdb/internal/storage/mvcc"
 	"github.com/duchm1606/ducklingdb/internal/util/hlc"
 )
 
-// Cache stores the latest timestamp at which each key was read.
-//
-// When the cache is full, the oldest entry (lowest timestamp) is evicted and
-// the low-water mark is advanced to its timestamp. Any key absent from the
-// cache is assumed to have been read at the low-water mark — a conservative
-// floor that may over-push but never under-pushes.
+// Read is the latest read of some key.
+type Read struct {
+	Timestamp hlc.Timestamp
+	// Txn is the only transaction that read at Timestamp, or zero if there may
+	// have been others. A transaction's own reads do not restrict its writes;
+	// without this exception, one that reads a key before writing it would always
+	// be pushed by itself.
+	Txn mvcc.TxnID
+}
+
+// later returns the read that restricts writes more.
+func later(a, b Read) Read {
+	switch {
+	case a.Timestamp.Less(b.Timestamp):
+		return b
+	case a.Timestamp.Equal(b.Timestamp) && a.Txn != b.Txn:
+		return Read{Timestamp: a.Timestamp}
+	default:
+		return a
+	}
+}
+
+// Cache maps every key to its latest read. It is exact for recent reads and errs
+// on the late side for older ones: when it grows too large it forgets which keys
+// they touched, and treats the whole keyspace as read at that time.
 //
 // Cache is safe for concurrent use.
 type Cache struct {
 	mu       sync.Mutex
-	reads    map[string]hlc.Timestamp
-	lowWater hlc.Timestamp
-	maxSize  int
+	floor    hlc.Timestamp
+	steps    []step // sorted by start; the first one starts at the empty key
+	maxSteps int
 }
 
-// New returns a Cache that holds up to maxSize entries before eviction. A
-// maxSize of 0 disables eviction-by-capacity (entries only age out via manual
-// SetLowWater calls). Callers should pick a bound appropriate to their
-// memory budget; CockroachDB's default is in the thousands of entries per
-// store.
-func New(maxSize int) *Cache {
+// step says that all keys from start up to the next step were last read at read.
+type step struct {
+	start []byte
+	read  Read
+}
+
+// New returns a cache that treats all keys as read at floor.
+func New(floor hlc.Timestamp, maxSteps int) *Cache {
 	return &Cache{
-		reads:   make(map[string]hlc.Timestamp),
-		maxSize: maxSize,
+		floor:    floor,
+		steps:    []step{{read: Read{Timestamp: floor}}},
+		maxSteps: maxSteps,
 	}
 }
 
-// Add records that key was read at timestamp. If a newer read is already
-// recorded for key, the existing entry is kept — the cache always holds the
-// highest timestamp.
-//
-// If recording this entry would exceed maxSize, the entry with the lowest
-// timestamp is evicted and the low-water mark is advanced to that timestamp.
-func (c *Cache) Add(key []byte, timestamp hlc.Timestamp) {
+// Add records that span was read.
+func (c *Cache) Add(span keys.Span, read Read) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// A read below the low-water mark is already covered by the floor; no
-	// need to insert it.
-	if timestamp.LessEq(c.lowWater) {
+	if read.Timestamp.LessEq(c.floor) {
 		return
 	}
-
-	k := string(key)
-	if existing, ok := c.reads[k]; ok {
-		if existing.Less(timestamp) {
-			c.reads[k] = timestamp
-		}
-		return
+	from, to := c.split(span.Start), len(c.steps)
+	if len(span.End) > 0 {
+		to = c.split(span.End)
 	}
-
-	if c.maxSize > 0 && len(c.reads) >= c.maxSize {
-		c.evictOldestLocked()
+	for i := from; i < to; i++ {
+		c.steps[i].read = later(c.steps[i].read, read)
 	}
-	c.reads[k] = timestamp
+	if len(c.steps) > c.maxSteps {
+		c.forget()
+	}
 }
 
-// GetMax returns the highest read timestamp that covers key. If key has no
-// explicit entry, the low-water mark is returned — the conservative floor.
-//
-// A writer at timestamp writeTS must push to at least GetMax(key).Next() to
-// avoid invalidating any past read.
-func (c *Cache) GetMax(key []byte) hlc.Timestamp {
+// Max returns the latest read of any key in span.
+func (c *Cache) Max(span keys.Span) Read {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if ts, ok := c.reads[string(key)]; ok {
-		return ts
-	}
-	return c.lowWater
-}
-
-// LowWater returns the current low-water mark. Keys without explicit entries
-// are assumed to have been read at this timestamp.
-func (c *Cache) LowWater() hlc.Timestamp {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.lowWater
-}
-
-// SetLowWater advances the low-water mark. Entries at or below the new mark
-// are pruned — they are already implicitly covered by the floor.
-//
-// This is primarily useful when rebuilding the cache after a restart (the
-// caller may know a safe floor from durable state) or when manually trimming
-// memory without waiting for Add to hit the size bound.
-func (c *Cache) SetLowWater(timestamp hlc.Timestamp) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if timestamp.LessEq(c.lowWater) {
-		return
-	}
-	c.lowWater = timestamp
-	for k, ts := range c.reads {
-		if ts.LessEq(timestamp) {
-			delete(c.reads, k)
+	i := c.find(span.Start)
+	latest := c.steps[i].read
+	for i++; i < len(c.steps); i++ {
+		if len(span.End) > 0 && bytes.Compare(c.steps[i].start, span.End) >= 0 {
+			break
 		}
+		latest = later(latest, c.steps[i].read)
 	}
+	return latest
 }
 
-// Len returns the number of explicit entries in the cache (excludes keys
-// covered only by the low-water mark).
-func (c *Cache) Len() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.reads)
+// find returns the index of the step that covers key.
+func (c *Cache) find(key []byte) int {
+	return sort.Search(len(c.steps), func(i int) bool {
+		return bytes.Compare(c.steps[i].start, key) > 0
+	}) - 1
 }
 
-// evictOldestLocked removes the entry with the lowest timestamp and advances
-// the low-water mark to that timestamp. Caller must hold c.mu.
-//
-// We scan the map on each eviction; at small capacities this is fine. A
-// production cache would use a priority queue or LRU list to make this O(1),
-// but the extra machinery is not pedagogically illuminating.
-func (c *Cache) evictOldestLocked() {
-	var (
-		oldestKey string
-		oldestTS  hlc.Timestamp
-		first     = true
-	)
-	for k, ts := range c.reads {
-		if first || ts.Less(oldestTS) {
-			oldestKey = k
-			oldestTS = ts
-			first = false
-		}
+// split makes a step start at key and returns its index.
+func (c *Cache) split(key []byte) int {
+	i := c.find(key)
+	if bytes.Equal(c.steps[i].start, key) {
+		return i
 	}
-	if !first {
-		delete(c.reads, oldestKey)
-		if c.lowWater.Less(oldestTS) {
-			c.lowWater = oldestTS
+	c.steps = slices.Insert(c.steps, i+1, step{start: bytes.Clone(key), read: c.steps[i].read})
+	return i + 1
+}
+
+// forget raises the floor until at most half of the allowed steps are left.
+func (c *Cache) forget() {
+	for len(c.steps) > max(1, c.maxSteps/2) {
+		var above []hlc.Timestamp
+		for _, s := range c.steps {
+			if c.floor.Less(s.read.Timestamp) {
+				above = append(above, s.read.Timestamp)
+			}
 		}
+		if len(above) > 0 {
+			slices.SortFunc(above, hlc.Timestamp.Compare)
+			c.floor = above[len(above)/2]
+		}
+		for i := range c.steps {
+			if c.steps[i].read.Timestamp.LessEq(c.floor) {
+				c.steps[i].read = Read{Timestamp: c.floor}
+			}
+		}
+		c.steps = slices.CompactFunc(c.steps, func(a, b step) bool { return a.read == b.read })
 	}
 }

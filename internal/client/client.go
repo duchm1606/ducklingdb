@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -33,9 +34,9 @@ const redirectBackoff = 50 * time.Millisecond
 var ErrTooManyRedirects = errors.New("client: too many leader redirects")
 
 // Client talks to a DucklingDB cluster, following NotLeaderError redirects to
-// whichever node currently leads. It is safe to reuse across calls; the
-// best-known leader address is remembered so a steady cluster is reached in one
-// hop after the first redirect.
+// whichever node currently leads. It is safe for concurrent use; the best-known
+// leader address is remembered so a steady cluster is reached in one hop after the
+// first redirect.
 //
 // When the node it is talking to becomes unreachable, the call fails and the
 // client moves on to another node it knows for the next one. It does not retry
@@ -43,8 +44,10 @@ var ErrTooManyRedirects = errors.New("client: too many leader redirects")
 // request took effect, and only the caller can tell if repeating it is safe.
 type Client struct {
 	rpcCtx *rpc.Context
-	addr   string
-	known  []string // every address seen, in rotation order
+
+	mu    sync.Mutex
+	addr  string
+	known []string // every address seen, in rotation order
 }
 
 // New returns a Client that starts by contacting the first of addrs. Listing
@@ -60,65 +63,71 @@ func (c *Client) Close() { c.rpcCtx.Close() }
 // ExecSQL runs sql, following leader redirects. The returned SQLResponse never
 // has NotLeader set — a redirect is followed, not surfaced.
 func (c *Client) ExecSQL(ctx context.Context, sql string) (*pb.SQLResponse, error) {
-	for attempt := 0; attempt < maxRedirects; attempt++ {
-		conn, err := c.rpcCtx.GRPCDialNode(c.addr)
-		if err != nil {
-			return nil, err
-		}
-		resp, err := pb.NewInternalClient(conn).ExecSQL(ctx, &pb.SQLRequest{Sql: sql})
-		if err != nil {
-			c.leaveUnreachable(err)
-			return nil, err
-		}
-		if resp.GetNotLeader() == nil {
-			return resp, nil
-		}
-		if err := c.followRedirect(ctx, resp.GetNotLeader()); err != nil {
-			return nil, err
-		}
-	}
-	return nil, ErrTooManyRedirects
+	return call(ctx, c, func(node pb.InternalClient) (*pb.SQLResponse, error) {
+		return node.ExecSQL(ctx, &pb.SQLRequest{Sql: sql})
+	})
 }
 
 // Batch runs a KV batch, following leader redirects. The returned BatchResponse
 // never has NotLeader set.
 func (c *Client) Batch(ctx context.Context, req *pb.BatchRequest) (*pb.BatchResponse, error) {
-	for attempt := 0; attempt < maxRedirects; attempt++ {
-		conn, err := c.rpcCtx.GRPCDialNode(c.addr)
+	return call(ctx, c, func(node pb.InternalClient) (*pb.BatchResponse, error) {
+		return node.Batch(ctx, req)
+	})
+}
+
+// call sends a request to the leader, wherever that turns out to be.
+func call[R interface{ GetNotLeader() *pb.NotLeaderError }](
+	ctx context.Context, c *Client, send func(pb.InternalClient) (R, error)) (R, error) {
+	var none R
+	for range maxRedirects {
+		addr := c.currentAddr()
+		conn, err := c.rpcCtx.GRPCDialNode(addr)
 		if err != nil {
-			return nil, err
+			return none, err
 		}
-		resp, err := pb.NewInternalClient(conn).Batch(ctx, req)
+		resp, err := send(pb.NewInternalClient(conn))
 		if err != nil {
-			c.leaveUnreachable(err)
-			return nil, err
+			c.leaveUnreachable(addr, err)
+			return none, err
 		}
 		if resp.GetNotLeader() == nil {
 			return resp, nil
 		}
-		if err := c.followRedirect(ctx, resp.GetNotLeader()); err != nil {
-			return nil, err
+		if err := c.followRedirect(ctx, addr, resp.GetNotLeader()); err != nil {
+			return none, err
 		}
 	}
-	return nil, ErrTooManyRedirects
+	return none, ErrTooManyRedirects
+}
+
+func (c *Client) currentAddr() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.addr
 }
 
 // leaveUnreachable makes the next call start at a different known node if err
-// says the current one could not serve us at all.
-func (c *Client) leaveUnreachable(err error) {
+// says that the one at addr could not serve us at all.
+func (c *Client) leaveUnreachable(addr string, err error) {
 	if code := status.Code(err); code != codes.Unavailable && code != codes.DeadlineExceeded {
 		return
 	}
-	i := slices.Index(c.known, c.addr)
-	c.addr = c.known[(i+1)%len(c.known)]
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.addr == addr { // unless another call has already moved on
+		c.addr = c.known[(slices.Index(c.known, addr)+1)%len(c.known)]
+	}
 }
 
-// followRedirect points the client at the leader named in nl. When the leader's
-// address is known it switches immediately; when it is unknown (mid-election),
-// it waits briefly so the next attempt retries the same node once a leader has
-// settled. Returns ctx.Err() if the context expires during the wait.
-func (c *Client) followRedirect(ctx context.Context, nl *pb.NotLeaderError) error {
-	if addr := nl.GetLeaderAddress(); addr != "" && addr != c.addr {
+// followRedirect points the client at the leader named by the node at from. When
+// the leader's address is known it switches immediately; when it is unknown
+// (mid-election), it waits briefly so the next attempt retries the same node once a
+// leader has settled. Returns ctx.Err() if the context expires during the wait.
+func (c *Client) followRedirect(ctx context.Context, from string, nl *pb.NotLeaderError) error {
+	if addr := nl.GetLeaderAddress(); addr != "" && addr != from {
+		c.mu.Lock()
+		defer c.mu.Unlock()
 		c.addr = addr
 		if !slices.Contains(c.known, addr) {
 			c.known = append(c.known, addr)

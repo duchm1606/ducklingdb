@@ -21,6 +21,105 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type TxnStatus int32
+
+const (
+	TxnStatus_PENDING   TxnStatus = 0
+	TxnStatus_COMMITTED TxnStatus = 1
+	TxnStatus_ABORTED   TxnStatus = 2
+)
+
+// Enum value maps for TxnStatus.
+var (
+	TxnStatus_name = map[int32]string{
+		0: "PENDING",
+		1: "COMMITTED",
+		2: "ABORTED",
+	}
+	TxnStatus_value = map[string]int32{
+		"PENDING":   0,
+		"COMMITTED": 1,
+		"ABORTED":   2,
+	}
+)
+
+func (x TxnStatus) Enum() *TxnStatus {
+	p := new(TxnStatus)
+	*p = x
+	return p
+}
+
+func (x TxnStatus) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (TxnStatus) Descriptor() protoreflect.EnumDescriptor {
+	return file_internal_proto_data_proto_enumTypes[0].Descriptor()
+}
+
+func (TxnStatus) Type() protoreflect.EnumType {
+	return &file_internal_proto_data_proto_enumTypes[0]
+}
+
+func (x TxnStatus) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use TxnStatus.Descriptor instead.
+func (TxnStatus) EnumDescriptor() ([]byte, []int) {
+	return file_internal_proto_data_proto_rawDescGZIP(), []int{0}
+}
+
+type Isolation int32
+
+const (
+	// A transaction whose commit timestamp moved past its read timestamp commits
+	// only if everything it read is still unchanged at the commit timestamp.
+	Isolation_SERIALIZABLE Isolation = 0
+	// It commits regardless, as long as no key it wrote was changed since its
+	// snapshot. Write skew is possible.
+	Isolation_SNAPSHOT Isolation = 1
+)
+
+// Enum value maps for Isolation.
+var (
+	Isolation_name = map[int32]string{
+		0: "SERIALIZABLE",
+		1: "SNAPSHOT",
+	}
+	Isolation_value = map[string]int32{
+		"SERIALIZABLE": 0,
+		"SNAPSHOT":     1,
+	}
+)
+
+func (x Isolation) Enum() *Isolation {
+	p := new(Isolation)
+	*p = x
+	return p
+}
+
+func (x Isolation) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (Isolation) Descriptor() protoreflect.EnumDescriptor {
+	return file_internal_proto_data_proto_enumTypes[1].Descriptor()
+}
+
+func (Isolation) Type() protoreflect.EnumType {
+	return &file_internal_proto_data_proto_enumTypes[1]
+}
+
+func (x Isolation) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use Isolation.Descriptor instead.
+func (Isolation) EnumDescriptor() ([]byte, []int) {
+	return file_internal_proto_data_proto_rawDescGZIP(), []int{1}
+}
+
 // Timestamp mirrors hlc.Timestamp — a hybrid logical clock value
 // with a wall-clock component (nanoseconds) and a logical counter.
 type Timestamp struct {
@@ -75,21 +174,23 @@ func (x *Timestamp) GetLogical() int32 {
 	return 0
 }
 
-// TxnMeta is the wire representation of a transaction's identity and
-// current state. It carries enough information for a remote node to
-// participate in conflict resolution without a round-trip to the
-// transaction record.
+// TxnMeta accompanies every request made on behalf of a transaction.
 type TxnMeta struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
-	Id             []byte                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`                // 16-byte TxnID
-	Status         int32                  `protobuf:"varint,2,opt,name=status,proto3" json:"status,omitempty"`       // 0=PENDING, 1=COMMITTED, 2=ABORTED
-	Isolation      int32                  `protobuf:"varint,3,opt,name=isolation,proto3" json:"isolation,omitempty"` // 0=SSI, 1=SI
-	ReadTimestamp  *Timestamp             `protobuf:"bytes,4,opt,name=read_timestamp,json=readTimestamp,proto3" json:"read_timestamp,omitempty"`
-	WriteTimestamp *Timestamp             `protobuf:"bytes,5,opt,name=write_timestamp,json=writeTimestamp,proto3" json:"write_timestamp,omitempty"`
-	MaxTimestamp   *Timestamp             `protobuf:"bytes,6,opt,name=max_timestamp,json=maxTimestamp,proto3" json:"max_timestamp,omitempty"`
-	Priority       int32                  `protobuf:"varint,7,opt,name=priority,proto3" json:"priority,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	Id             []byte                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"` // 16-byte TxnID, new for every attempt
+	Isolation      Isolation              `protobuf:"varint,2,opt,name=isolation,proto3,enum=ducklingdb.proto.Isolation" json:"isolation,omitempty"`
+	Priority       int32                  `protobuf:"varint,3,opt,name=priority,proto3" json:"priority,omitempty"`                                  // the higher one wins a deadlock
+	ActiveSince    *Timestamp             `protobuf:"bytes,4,opt,name=active_since,json=activeSince,proto3" json:"active_since,omitempty"`          // when it first wrote; unset while read-only
+	Sequence       int32                  `protobuf:"varint,5,opt,name=sequence,proto3" json:"sequence,omitempty"`                                  // numbers its writes, see mvcc.TxnMeta.Seq
+	ReadTimestamp  *Timestamp             `protobuf:"bytes,6,opt,name=read_timestamp,json=readTimestamp,proto3" json:"read_timestamp,omitempty"`    // the snapshot it reads
+	WriteTimestamp *Timestamp             `protobuf:"bytes,7,opt,name=write_timestamp,json=writeTimestamp,proto3" json:"write_timestamp,omitempty"` // where it would commit; only moves forward
+	MaxTimestamp   *Timestamp             `protobuf:"bytes,8,opt,name=max_timestamp,json=maxTimestamp,proto3" json:"max_timestamp,omitempty"`       // end of its uncertainty window
+	// Clock readings of the nodes it has read from, taken at first contact. Any
+	// value above such a reading was written on that node after the transaction
+	// began, so there is nothing uncertain about it.
+	Observed      map[int32]*Timestamp `protobuf:"bytes,9,rep,name=observed,proto3" json:"observed,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TxnMeta) Reset() {
@@ -129,16 +230,30 @@ func (x *TxnMeta) GetId() []byte {
 	return nil
 }
 
-func (x *TxnMeta) GetStatus() int32 {
+func (x *TxnMeta) GetIsolation() Isolation {
 	if x != nil {
-		return x.Status
+		return x.Isolation
+	}
+	return Isolation_SERIALIZABLE
+}
+
+func (x *TxnMeta) GetPriority() int32 {
+	if x != nil {
+		return x.Priority
 	}
 	return 0
 }
 
-func (x *TxnMeta) GetIsolation() int32 {
+func (x *TxnMeta) GetActiveSince() *Timestamp {
 	if x != nil {
-		return x.Isolation
+		return x.ActiveSince
+	}
+	return nil
+}
+
+func (x *TxnMeta) GetSequence() int32 {
+	if x != nil {
+		return x.Sequence
 	}
 	return 0
 }
@@ -164,15 +279,80 @@ func (x *TxnMeta) GetMaxTimestamp() *Timestamp {
 	return nil
 }
 
-func (x *TxnMeta) GetPriority() int32 {
+func (x *TxnMeta) GetObserved() map[int32]*Timestamp {
 	if x != nil {
-		return x.Priority
+		return x.Observed
 	}
-	return 0
+	return nil
+}
+
+// TxnRecord decides the fate of a transaction: all its intents take effect at the
+// moment the status here becomes COMMITTED.
+//
+// A record exists only once there is something to say that an intent does not:
+// that the transaction finished, was pushed, or has been running for a while.
+type TxnRecord struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Status         TxnStatus              `protobuf:"varint,1,opt,name=status,proto3,enum=ducklingdb.proto.TxnStatus" json:"status,omitempty"`
+	WriteTimestamp *Timestamp             `protobuf:"bytes,2,opt,name=write_timestamp,json=writeTimestamp,proto3" json:"write_timestamp,omitempty"` // commit timestamp, or the lowest one allowed
+	Heartbeat      *Timestamp             `protobuf:"bytes,3,opt,name=heartbeat,proto3" json:"heartbeat,omitempty"`                                 // when its coordinator last showed signs of life
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *TxnRecord) Reset() {
+	*x = TxnRecord{}
+	mi := &file_internal_proto_data_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TxnRecord) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TxnRecord) ProtoMessage() {}
+
+func (x *TxnRecord) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_data_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TxnRecord.ProtoReflect.Descriptor instead.
+func (*TxnRecord) Descriptor() ([]byte, []int) {
+	return file_internal_proto_data_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *TxnRecord) GetStatus() TxnStatus {
+	if x != nil {
+		return x.Status
+	}
+	return TxnStatus_PENDING
+}
+
+func (x *TxnRecord) GetWriteTimestamp() *Timestamp {
+	if x != nil {
+		return x.WriteTimestamp
+	}
+	return nil
+}
+
+func (x *TxnRecord) GetHeartbeat() *Timestamp {
+	if x != nil {
+		return x.Heartbeat
+	}
+	return nil
 }
 
 // Value wraps raw bytes with an optional timestamp, used in
-// KV responses to return both the data and its version.
+// KV responses to return both the data and the timestamp it was read at.
 type Value struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RawBytes      []byte                 `protobuf:"bytes,1,opt,name=raw_bytes,json=rawBytes,proto3" json:"raw_bytes,omitempty"`
@@ -183,7 +363,7 @@ type Value struct {
 
 func (x *Value) Reset() {
 	*x = Value{}
-	mi := &file_internal_proto_data_proto_msgTypes[2]
+	mi := &file_internal_proto_data_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -195,7 +375,7 @@ func (x *Value) String() string {
 func (*Value) ProtoMessage() {}
 
 func (x *Value) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_data_proto_msgTypes[2]
+	mi := &file_internal_proto_data_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -208,7 +388,7 @@ func (x *Value) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Value.ProtoReflect.Descriptor instead.
 func (*Value) Descriptor() ([]byte, []int) {
-	return file_internal_proto_data_proto_rawDescGZIP(), []int{2}
+	return file_internal_proto_data_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *Value) GetRawBytes() []byte {
@@ -236,7 +416,7 @@ type KeyValue struct {
 
 func (x *KeyValue) Reset() {
 	*x = KeyValue{}
-	mi := &file_internal_proto_data_proto_msgTypes[3]
+	mi := &file_internal_proto_data_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -248,7 +428,7 @@ func (x *KeyValue) String() string {
 func (*KeyValue) ProtoMessage() {}
 
 func (x *KeyValue) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_data_proto_msgTypes[3]
+	mi := &file_internal_proto_data_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -261,7 +441,7 @@ func (x *KeyValue) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KeyValue.ProtoReflect.Descriptor instead.
 func (*KeyValue) Descriptor() ([]byte, []int) {
-	return file_internal_proto_data_proto_rawDescGZIP(), []int{3}
+	return file_internal_proto_data_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *KeyValue) GetKey() []byte {
@@ -278,19 +458,25 @@ func (x *KeyValue) GetValue() *Value {
 	return nil
 }
 
-// Error carries a structured error from the server back to the client.
-// For now it's a simple string; future milestones may add typed error
-// variants (WriteIntentError, WriteTooOldError, etc.).
+// Error says why a batch was not executed. None of its requests took effect.
 type Error struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Message       string                 `protobuf:"bytes,1,opt,name=message,proto3" json:"message,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Message string                 `protobuf:"bytes,1,opt,name=message,proto3" json:"message,omitempty"`
+	// Types that are valid to be assigned to Detail:
+	//
+	//	*Error_WriteIntent
+	//	*Error_WriteTooOld
+	//	*Error_SnapshotTooOld
+	//	*Error_TxnRetry
+	//	*Error_PushFailed
+	Detail        isError_Detail `protobuf_oneof:"detail"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Error) Reset() {
 	*x = Error{}
-	mi := &file_internal_proto_data_proto_msgTypes[4]
+	mi := &file_internal_proto_data_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -302,7 +488,7 @@ func (x *Error) String() string {
 func (*Error) ProtoMessage() {}
 
 func (x *Error) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_data_proto_msgTypes[4]
+	mi := &file_internal_proto_data_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -315,7 +501,7 @@ func (x *Error) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Error.ProtoReflect.Descriptor instead.
 func (*Error) Descriptor() ([]byte, []int) {
-	return file_internal_proto_data_proto_rawDescGZIP(), []int{4}
+	return file_internal_proto_data_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *Error) GetMessage() string {
@@ -325,6 +511,393 @@ func (x *Error) GetMessage() string {
 	return ""
 }
 
+func (x *Error) GetDetail() isError_Detail {
+	if x != nil {
+		return x.Detail
+	}
+	return nil
+}
+
+func (x *Error) GetWriteIntent() *WriteIntentError {
+	if x != nil {
+		if x, ok := x.Detail.(*Error_WriteIntent); ok {
+			return x.WriteIntent
+		}
+	}
+	return nil
+}
+
+func (x *Error) GetWriteTooOld() *WriteTooOldError {
+	if x != nil {
+		if x, ok := x.Detail.(*Error_WriteTooOld); ok {
+			return x.WriteTooOld
+		}
+	}
+	return nil
+}
+
+func (x *Error) GetSnapshotTooOld() *SnapshotTooOldError {
+	if x != nil {
+		if x, ok := x.Detail.(*Error_SnapshotTooOld); ok {
+			return x.SnapshotTooOld
+		}
+	}
+	return nil
+}
+
+func (x *Error) GetTxnRetry() *TxnRetryError {
+	if x != nil {
+		if x, ok := x.Detail.(*Error_TxnRetry); ok {
+			return x.TxnRetry
+		}
+	}
+	return nil
+}
+
+func (x *Error) GetPushFailed() *PushFailedError {
+	if x != nil {
+		if x, ok := x.Detail.(*Error_PushFailed); ok {
+			return x.PushFailed
+		}
+	}
+	return nil
+}
+
+type isError_Detail interface {
+	isError_Detail()
+}
+
+type Error_WriteIntent struct {
+	// Handled by the leader, which waits or pushes and tries again.
+	WriteIntent *WriteIntentError `protobuf:"bytes,2,opt,name=write_intent,json=writeIntent,proto3,oneof"`
+}
+
+type Error_WriteTooOld struct {
+	WriteTooOld *WriteTooOldError `protobuf:"bytes,3,opt,name=write_too_old,json=writeTooOld,proto3,oneof"`
+}
+
+type Error_SnapshotTooOld struct {
+	// Handled by the transaction's coordinator.
+	SnapshotTooOld *SnapshotTooOldError `protobuf:"bytes,4,opt,name=snapshot_too_old,json=snapshotTooOld,proto3,oneof"`
+}
+
+type Error_TxnRetry struct {
+	TxnRetry *TxnRetryError `protobuf:"bytes,5,opt,name=txn_retry,json=txnRetry,proto3,oneof"`
+}
+
+type Error_PushFailed struct {
+	// Answers a PushTxnRequest whose target keeps running.
+	PushFailed *PushFailedError `protobuf:"bytes,6,opt,name=push_failed,json=pushFailed,proto3,oneof"`
+}
+
+func (*Error_WriteIntent) isError_Detail() {}
+
+func (*Error_WriteTooOld) isError_Detail() {}
+
+func (*Error_SnapshotTooOld) isError_Detail() {}
+
+func (*Error_TxnRetry) isError_Detail() {}
+
+func (*Error_PushFailed) isError_Detail() {}
+
+// Intent is an uncommitted write of some other transaction.
+type Intent struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Key            []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	TxnId          []byte                 `protobuf:"bytes,2,opt,name=txn_id,json=txnId,proto3" json:"txn_id,omitempty"`
+	TxnPriority    int32                  `protobuf:"varint,3,opt,name=txn_priority,json=txnPriority,proto3" json:"txn_priority,omitempty"`
+	TxnActiveSince *Timestamp             `protobuf:"bytes,4,opt,name=txn_active_since,json=txnActiveSince,proto3" json:"txn_active_since,omitempty"`
+	Timestamp      *Timestamp             `protobuf:"bytes,5,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *Intent) Reset() {
+	*x = Intent{}
+	mi := &file_internal_proto_data_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Intent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Intent) ProtoMessage() {}
+
+func (x *Intent) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_data_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Intent.ProtoReflect.Descriptor instead.
+func (*Intent) Descriptor() ([]byte, []int) {
+	return file_internal_proto_data_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *Intent) GetKey() []byte {
+	if x != nil {
+		return x.Key
+	}
+	return nil
+}
+
+func (x *Intent) GetTxnId() []byte {
+	if x != nil {
+		return x.TxnId
+	}
+	return nil
+}
+
+func (x *Intent) GetTxnPriority() int32 {
+	if x != nil {
+		return x.TxnPriority
+	}
+	return 0
+}
+
+func (x *Intent) GetTxnActiveSince() *Timestamp {
+	if x != nil {
+		return x.TxnActiveSince
+	}
+	return nil
+}
+
+func (x *Intent) GetTimestamp() *Timestamp {
+	if x != nil {
+		return x.Timestamp
+	}
+	return nil
+}
+
+type WriteIntentError struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Intents []*Intent              `protobuf:"bytes,1,rep,name=intents,proto3" json:"intents,omitempty"`
+	// Set if they are in the way of a read, which has no problem with intents above
+	// this timestamp.
+	Above         *Timestamp `protobuf:"bytes,2,opt,name=above,proto3" json:"above,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WriteIntentError) Reset() {
+	*x = WriteIntentError{}
+	mi := &file_internal_proto_data_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WriteIntentError) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WriteIntentError) ProtoMessage() {}
+
+func (x *WriteIntentError) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_data_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WriteIntentError.ProtoReflect.Descriptor instead.
+func (*WriteIntentError) Descriptor() ([]byte, []int) {
+	return file_internal_proto_data_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *WriteIntentError) GetIntents() []*Intent {
+	if x != nil {
+		return x.Intents
+	}
+	return nil
+}
+
+func (x *WriteIntentError) GetAbove() *Timestamp {
+	if x != nil {
+		return x.Above
+	}
+	return nil
+}
+
+type WriteTooOldError struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	ExistingTimestamp *Timestamp             `protobuf:"bytes,1,opt,name=existing_timestamp,json=existingTimestamp,proto3" json:"existing_timestamp,omitempty"` // the write has to go above this
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *WriteTooOldError) Reset() {
+	*x = WriteTooOldError{}
+	mi := &file_internal_proto_data_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WriteTooOldError) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WriteTooOldError) ProtoMessage() {}
+
+func (x *WriteTooOldError) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_data_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WriteTooOldError.ProtoReflect.Descriptor instead.
+func (*WriteTooOldError) Descriptor() ([]byte, []int) {
+	return file_internal_proto_data_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *WriteTooOldError) GetExistingTimestamp() *Timestamp {
+	if x != nil {
+		return x.ExistingTimestamp
+	}
+	return nil
+}
+
+// SnapshotTooOldError: the transaction can go on only if it moves its snapshot
+// forward to retry_timestamp, for one of these reasons:
+//   - it found a value that may have been written before it began;
+//   - it is about to overwrite a change it has not seen;
+//   - it can commit no lower than that, and has to read and write at one instant.
+type SnapshotTooOldError struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	RetryTimestamp *Timestamp             `protobuf:"bytes,1,opt,name=retry_timestamp,json=retryTimestamp,proto3" json:"retry_timestamp,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *SnapshotTooOldError) Reset() {
+	*x = SnapshotTooOldError{}
+	mi := &file_internal_proto_data_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotTooOldError) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotTooOldError) ProtoMessage() {}
+
+func (x *SnapshotTooOldError) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_data_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotTooOldError.ProtoReflect.Descriptor instead.
+func (*SnapshotTooOldError) Descriptor() ([]byte, []int) {
+	return file_internal_proto_data_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *SnapshotTooOldError) GetRetryTimestamp() *Timestamp {
+	if x != nil {
+		return x.RetryTimestamp
+	}
+	return nil
+}
+
+// TxnRetryError: this attempt cannot commit. Its intents are to be removed and
+// the transaction started over.
+type TxnRetryError struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TxnRetryError) Reset() {
+	*x = TxnRetryError{}
+	mi := &file_internal_proto_data_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TxnRetryError) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TxnRetryError) ProtoMessage() {}
+
+func (x *TxnRetryError) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_data_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TxnRetryError.ProtoReflect.Descriptor instead.
+func (*TxnRetryError) Descriptor() ([]byte, []int) {
+	return file_internal_proto_data_proto_rawDescGZIP(), []int{10}
+}
+
+type PushFailedError struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PushFailedError) Reset() {
+	*x = PushFailedError{}
+	mi := &file_internal_proto_data_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PushFailedError) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PushFailedError) ProtoMessage() {}
+
+func (x *PushFailedError) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_data_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PushFailedError.ProtoReflect.Descriptor instead.
+func (*PushFailedError) Descriptor() ([]byte, []int) {
+	return file_internal_proto_data_proto_rawDescGZIP(), []int{11}
+}
+
 var File_internal_proto_data_proto protoreflect.FileDescriptor
 
 const file_internal_proto_data_proto_rawDesc = "" +
@@ -332,23 +905,61 @@ const file_internal_proto_data_proto_rawDesc = "" +
 	"\x19internal/proto/data.proto\x12\x10ducklingdb.proto\"B\n" +
 	"\tTimestamp\x12\x1b\n" +
 	"\twall_time\x18\x01 \x01(\x03R\bwallTime\x12\x18\n" +
-	"\alogical\x18\x02 \x01(\x05R\alogical\"\xb7\x02\n" +
+	"\alogical\x18\x02 \x01(\x05R\alogical\"\xb7\x04\n" +
 	"\aTxnMeta\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\fR\x02id\x12\x16\n" +
-	"\x06status\x18\x02 \x01(\x05R\x06status\x12\x1c\n" +
-	"\tisolation\x18\x03 \x01(\x05R\tisolation\x12B\n" +
-	"\x0eread_timestamp\x18\x04 \x01(\v2\x1b.ducklingdb.proto.TimestampR\rreadTimestamp\x12D\n" +
-	"\x0fwrite_timestamp\x18\x05 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x0ewriteTimestamp\x12@\n" +
-	"\rmax_timestamp\x18\x06 \x01(\v2\x1b.ducklingdb.proto.TimestampR\fmaxTimestamp\x12\x1a\n" +
-	"\bpriority\x18\a \x01(\x05R\bpriority\"_\n" +
+	"\x02id\x18\x01 \x01(\fR\x02id\x129\n" +
+	"\tisolation\x18\x02 \x01(\x0e2\x1b.ducklingdb.proto.IsolationR\tisolation\x12\x1a\n" +
+	"\bpriority\x18\x03 \x01(\x05R\bpriority\x12>\n" +
+	"\factive_since\x18\x04 \x01(\v2\x1b.ducklingdb.proto.TimestampR\vactiveSince\x12\x1a\n" +
+	"\bsequence\x18\x05 \x01(\x05R\bsequence\x12B\n" +
+	"\x0eread_timestamp\x18\x06 \x01(\v2\x1b.ducklingdb.proto.TimestampR\rreadTimestamp\x12D\n" +
+	"\x0fwrite_timestamp\x18\a \x01(\v2\x1b.ducklingdb.proto.TimestampR\x0ewriteTimestamp\x12@\n" +
+	"\rmax_timestamp\x18\b \x01(\v2\x1b.ducklingdb.proto.TimestampR\fmaxTimestamp\x12C\n" +
+	"\bobserved\x18\t \x03(\v2'.ducklingdb.proto.TxnMeta.ObservedEntryR\bobserved\x1aX\n" +
+	"\rObservedEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\x05R\x03key\x121\n" +
+	"\x05value\x18\x02 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x05value:\x028\x01\"\xc1\x01\n" +
+	"\tTxnRecord\x123\n" +
+	"\x06status\x18\x01 \x01(\x0e2\x1b.ducklingdb.proto.TxnStatusR\x06status\x12D\n" +
+	"\x0fwrite_timestamp\x18\x02 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x0ewriteTimestamp\x129\n" +
+	"\theartbeat\x18\x03 \x01(\v2\x1b.ducklingdb.proto.TimestampR\theartbeat\"_\n" +
 	"\x05Value\x12\x1b\n" +
 	"\traw_bytes\x18\x01 \x01(\fR\brawBytes\x129\n" +
 	"\ttimestamp\x18\x02 \x01(\v2\x1b.ducklingdb.proto.TimestampR\ttimestamp\"K\n" +
 	"\bKeyValue\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12-\n" +
-	"\x05value\x18\x02 \x01(\v2\x17.ducklingdb.proto.ValueR\x05value\"!\n" +
+	"\x05value\x18\x02 \x01(\v2\x17.ducklingdb.proto.ValueR\x05value\"\x97\x03\n" +
 	"\x05Error\x12\x18\n" +
-	"\amessage\x18\x01 \x01(\tR\amessageB0Z.github.com/duchm1606/ducklingdb/internal/protob\x06proto3"
+	"\amessage\x18\x01 \x01(\tR\amessage\x12G\n" +
+	"\fwrite_intent\x18\x02 \x01(\v2\".ducklingdb.proto.WriteIntentErrorH\x00R\vwriteIntent\x12H\n" +
+	"\rwrite_too_old\x18\x03 \x01(\v2\".ducklingdb.proto.WriteTooOldErrorH\x00R\vwriteTooOld\x12Q\n" +
+	"\x10snapshot_too_old\x18\x04 \x01(\v2%.ducklingdb.proto.SnapshotTooOldErrorH\x00R\x0esnapshotTooOld\x12>\n" +
+	"\ttxn_retry\x18\x05 \x01(\v2\x1f.ducklingdb.proto.TxnRetryErrorH\x00R\btxnRetry\x12D\n" +
+	"\vpush_failed\x18\x06 \x01(\v2!.ducklingdb.proto.PushFailedErrorH\x00R\n" +
+	"pushFailedB\b\n" +
+	"\x06detail\"\xd6\x01\n" +
+	"\x06Intent\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\fR\x03key\x12\x15\n" +
+	"\x06txn_id\x18\x02 \x01(\fR\x05txnId\x12!\n" +
+	"\ftxn_priority\x18\x03 \x01(\x05R\vtxnPriority\x12E\n" +
+	"\x10txn_active_since\x18\x04 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x0etxnActiveSince\x129\n" +
+	"\ttimestamp\x18\x05 \x01(\v2\x1b.ducklingdb.proto.TimestampR\ttimestamp\"y\n" +
+	"\x10WriteIntentError\x122\n" +
+	"\aintents\x18\x01 \x03(\v2\x18.ducklingdb.proto.IntentR\aintents\x121\n" +
+	"\x05above\x18\x02 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x05above\"^\n" +
+	"\x10WriteTooOldError\x12J\n" +
+	"\x12existing_timestamp\x18\x01 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x11existingTimestamp\"[\n" +
+	"\x13SnapshotTooOldError\x12D\n" +
+	"\x0fretry_timestamp\x18\x01 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x0eretryTimestamp\"\x0f\n" +
+	"\rTxnRetryError\"\x11\n" +
+	"\x0fPushFailedError*4\n" +
+	"\tTxnStatus\x12\v\n" +
+	"\aPENDING\x10\x00\x12\r\n" +
+	"\tCOMMITTED\x10\x01\x12\v\n" +
+	"\aABORTED\x10\x02*+\n" +
+	"\tIsolation\x12\x10\n" +
+	"\fSERIALIZABLE\x10\x00\x12\f\n" +
+	"\bSNAPSHOT\x10\x01B0Z.github.com/duchm1606/ducklingdb/internal/protob\x06proto3"
 
 var (
 	file_internal_proto_data_proto_rawDescOnce sync.Once
@@ -362,25 +973,54 @@ func file_internal_proto_data_proto_rawDescGZIP() []byte {
 	return file_internal_proto_data_proto_rawDescData
 }
 
-var file_internal_proto_data_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_internal_proto_data_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_internal_proto_data_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_internal_proto_data_proto_goTypes = []any{
-	(*Timestamp)(nil), // 0: ducklingdb.proto.Timestamp
-	(*TxnMeta)(nil),   // 1: ducklingdb.proto.TxnMeta
-	(*Value)(nil),     // 2: ducklingdb.proto.Value
-	(*KeyValue)(nil),  // 3: ducklingdb.proto.KeyValue
-	(*Error)(nil),     // 4: ducklingdb.proto.Error
+	(TxnStatus)(0),              // 0: ducklingdb.proto.TxnStatus
+	(Isolation)(0),              // 1: ducklingdb.proto.Isolation
+	(*Timestamp)(nil),           // 2: ducklingdb.proto.Timestamp
+	(*TxnMeta)(nil),             // 3: ducklingdb.proto.TxnMeta
+	(*TxnRecord)(nil),           // 4: ducklingdb.proto.TxnRecord
+	(*Value)(nil),               // 5: ducklingdb.proto.Value
+	(*KeyValue)(nil),            // 6: ducklingdb.proto.KeyValue
+	(*Error)(nil),               // 7: ducklingdb.proto.Error
+	(*Intent)(nil),              // 8: ducklingdb.proto.Intent
+	(*WriteIntentError)(nil),    // 9: ducklingdb.proto.WriteIntentError
+	(*WriteTooOldError)(nil),    // 10: ducklingdb.proto.WriteTooOldError
+	(*SnapshotTooOldError)(nil), // 11: ducklingdb.proto.SnapshotTooOldError
+	(*TxnRetryError)(nil),       // 12: ducklingdb.proto.TxnRetryError
+	(*PushFailedError)(nil),     // 13: ducklingdb.proto.PushFailedError
+	nil,                         // 14: ducklingdb.proto.TxnMeta.ObservedEntry
 }
 var file_internal_proto_data_proto_depIdxs = []int32{
-	0, // 0: ducklingdb.proto.TxnMeta.read_timestamp:type_name -> ducklingdb.proto.Timestamp
-	0, // 1: ducklingdb.proto.TxnMeta.write_timestamp:type_name -> ducklingdb.proto.Timestamp
-	0, // 2: ducklingdb.proto.TxnMeta.max_timestamp:type_name -> ducklingdb.proto.Timestamp
-	0, // 3: ducklingdb.proto.Value.timestamp:type_name -> ducklingdb.proto.Timestamp
-	2, // 4: ducklingdb.proto.KeyValue.value:type_name -> ducklingdb.proto.Value
-	5, // [5:5] is the sub-list for method output_type
-	5, // [5:5] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	1,  // 0: ducklingdb.proto.TxnMeta.isolation:type_name -> ducklingdb.proto.Isolation
+	2,  // 1: ducklingdb.proto.TxnMeta.active_since:type_name -> ducklingdb.proto.Timestamp
+	2,  // 2: ducklingdb.proto.TxnMeta.read_timestamp:type_name -> ducklingdb.proto.Timestamp
+	2,  // 3: ducklingdb.proto.TxnMeta.write_timestamp:type_name -> ducklingdb.proto.Timestamp
+	2,  // 4: ducklingdb.proto.TxnMeta.max_timestamp:type_name -> ducklingdb.proto.Timestamp
+	14, // 5: ducklingdb.proto.TxnMeta.observed:type_name -> ducklingdb.proto.TxnMeta.ObservedEntry
+	0,  // 6: ducklingdb.proto.TxnRecord.status:type_name -> ducklingdb.proto.TxnStatus
+	2,  // 7: ducklingdb.proto.TxnRecord.write_timestamp:type_name -> ducklingdb.proto.Timestamp
+	2,  // 8: ducklingdb.proto.TxnRecord.heartbeat:type_name -> ducklingdb.proto.Timestamp
+	2,  // 9: ducklingdb.proto.Value.timestamp:type_name -> ducklingdb.proto.Timestamp
+	5,  // 10: ducklingdb.proto.KeyValue.value:type_name -> ducklingdb.proto.Value
+	9,  // 11: ducklingdb.proto.Error.write_intent:type_name -> ducklingdb.proto.WriteIntentError
+	10, // 12: ducklingdb.proto.Error.write_too_old:type_name -> ducklingdb.proto.WriteTooOldError
+	11, // 13: ducklingdb.proto.Error.snapshot_too_old:type_name -> ducklingdb.proto.SnapshotTooOldError
+	12, // 14: ducklingdb.proto.Error.txn_retry:type_name -> ducklingdb.proto.TxnRetryError
+	13, // 15: ducklingdb.proto.Error.push_failed:type_name -> ducklingdb.proto.PushFailedError
+	2,  // 16: ducklingdb.proto.Intent.txn_active_since:type_name -> ducklingdb.proto.Timestamp
+	2,  // 17: ducklingdb.proto.Intent.timestamp:type_name -> ducklingdb.proto.Timestamp
+	8,  // 18: ducklingdb.proto.WriteIntentError.intents:type_name -> ducklingdb.proto.Intent
+	2,  // 19: ducklingdb.proto.WriteIntentError.above:type_name -> ducklingdb.proto.Timestamp
+	2,  // 20: ducklingdb.proto.WriteTooOldError.existing_timestamp:type_name -> ducklingdb.proto.Timestamp
+	2,  // 21: ducklingdb.proto.SnapshotTooOldError.retry_timestamp:type_name -> ducklingdb.proto.Timestamp
+	2,  // 22: ducklingdb.proto.TxnMeta.ObservedEntry.value:type_name -> ducklingdb.proto.Timestamp
+	23, // [23:23] is the sub-list for method output_type
+	23, // [23:23] is the sub-list for method input_type
+	23, // [23:23] is the sub-list for extension type_name
+	23, // [23:23] is the sub-list for extension extendee
+	0,  // [0:23] is the sub-list for field type_name
 }
 
 func init() { file_internal_proto_data_proto_init() }
@@ -388,18 +1028,26 @@ func file_internal_proto_data_proto_init() {
 	if File_internal_proto_data_proto != nil {
 		return
 	}
+	file_internal_proto_data_proto_msgTypes[5].OneofWrappers = []any{
+		(*Error_WriteIntent)(nil),
+		(*Error_WriteTooOld)(nil),
+		(*Error_SnapshotTooOld)(nil),
+		(*Error_TxnRetry)(nil),
+		(*Error_PushFailed)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_proto_data_proto_rawDesc), len(file_internal_proto_data_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   5,
+			NumEnums:      2,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
 		GoTypes:           file_internal_proto_data_proto_goTypes,
 		DependencyIndexes: file_internal_proto_data_proto_depIdxs,
+		EnumInfos:         file_internal_proto_data_proto_enumTypes,
 		MessageInfos:      file_internal_proto_data_proto_msgTypes,
 	}.Build()
 	File_internal_proto_data_proto = out.File

@@ -87,13 +87,9 @@ func TestReplicaRetriesPeerResolution(t *testing.T) {
 		"peer resolution did not retry")
 }
 
-// TestMixedBatchRejected pins that a batch containing both reads and writes is
-// refused rather than answered with a fabricated response.
-//
-// Such a batch takes the Raft path, where the response is rebuilt from the
-// request shape — so the Get came back as an empty PutResponse and the read
-// result was silently dropped.
-func TestMixedBatchRejected(t *testing.T) {
+// A batch that both reads and writes goes through the Raft log. The answers must
+// still be those of the reads in it, at their place in the batch.
+func TestMixedBatchReturnsWhatItRead(t *testing.T) {
 	n, err := NewNode(NodeConfig{Addr: ":0", DataDir: t.TempDir(), NodeID: 1})
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)
@@ -104,26 +100,20 @@ func TestMixedBatchRejected(t *testing.T) {
 		t.Fatal("no leader")
 	}
 
-	conn, err := n.RPCContext().GRPCDialNode(n.RPCAddr())
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	client := pb.NewInternalClient(conn)
-
-	resp, err := client.Batch(context.Background(), &pb.BatchRequest{
-		Header: &pb.Header{Timestamp: &pb.Timestamp{WallTime: 100}},
-		Requests: []*pb.RequestUnion{
-			{Value: &pb.RequestUnion_Get{Get: &pb.GetRequest{Key: []byte("k")}}},
-			{Value: &pb.RequestUnion_Put{Put: &pb.PutRequest{
-				Key: []byte("k"), Value: &pb.Value{RawBytes: []byte("v")},
-			}}},
-		},
-	})
-	if err == nil {
-		t.Fatalf("mixed read/write batch should be rejected, got response %+v", resp)
-	}
-	if !strings.Contains(err.Error(), "mixes reads and writes") {
-		t.Fatalf("unexpected error for mixed batch: %v", err)
+	read := readBatch([]byte("k")).Requests[0]
+	write := func(v string) *pb.RequestUnion { return writeBatch([]byte("k"), []byte(v)).Requests[0] }
+	client := dialNode(t, n.RPCAddr())
+	for _, step := range []struct{ write, before, after string }{{"one", "", "one"}, {"two", "one", "two"}} {
+		resp, err := client.Batch(context.Background(), &pb.BatchRequest{
+			Requests: []*pb.RequestUnion{read, write(step.write), read}})
+		if err != nil || resp.Error != nil {
+			t.Fatalf("mixed batch: %v, %v", err, resp.GetError())
+		}
+		before := string(resp.Responses[0].GetGet().GetValue().GetRawBytes())
+		after := string(resp.Responses[2].GetGet().GetValue().GetRawBytes())
+		if before != step.before || after != step.after {
+			t.Errorf("read %q before and %q after writing %q, want %q and %q", before, after, step.write, step.before, step.after)
+		}
 	}
 }
 
@@ -161,10 +151,5 @@ func TestDeterministicRequestErrorStaysInBand(t *testing.T) {
 	}
 	if resp == nil || resp.Error == nil {
 		t.Fatalf("expected resp.Error to carry the failure, got %+v", resp)
-	}
-
-	// And it must not be recorded as divergence: every replica fails identically.
-	if got := n.getReplica().ApplyErrorCount(); got != 0 {
-		t.Errorf("deterministic request failure counted as divergence: ApplyErrorCount=%d", got)
 	}
 }

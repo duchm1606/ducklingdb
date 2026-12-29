@@ -197,7 +197,6 @@ func TestBatchRPCPutAndGet(t *testing.T) {
 	appliedBefore := waitForStableApplied(t, n, 5*time.Second)
 
 	putResp, err := client.Batch(context.Background(), &pb.BatchRequest{
-		Header: &pb.Header{Timestamp: &pb.Timestamp{WallTime: 100}},
 		Requests: []*pb.RequestUnion{
 			{Value: &pb.RequestUnion_Put{Put: &pb.PutRequest{
 				Key:   []byte("rpc-key"),
@@ -223,7 +222,6 @@ func TestBatchRPCPutAndGet(t *testing.T) {
 	}
 
 	getResp, err := client.Batch(context.Background(), &pb.BatchRequest{
-		Header: &pb.Header{Timestamp: &pb.Timestamp{WallTime: 100, Logical: 1}},
 		Requests: []*pb.RequestUnion{
 			{Value: &pb.RequestUnion_Get{Get: &pb.GetRequest{
 				Key: []byte("rpc-key"),
@@ -279,7 +277,6 @@ func TestCrossNodeBatchRPC(t *testing.T) {
 	appliedBefore := waitForStableApplied(t, nodeA, 5*time.Second)
 
 	_, err = client.Batch(context.Background(), &pb.BatchRequest{
-		Header: &pb.Header{Timestamp: &pb.Timestamp{WallTime: 100}},
 		Requests: []*pb.RequestUnion{
 			{Value: &pb.RequestUnion_Put{Put: &pb.PutRequest{
 				Key:   []byte("cross-key"),
@@ -301,7 +298,6 @@ func TestCrossNodeBatchRPC(t *testing.T) {
 	}
 
 	getResp, err := client.Batch(context.Background(), &pb.BatchRequest{
-		Header: &pb.Header{Timestamp: &pb.Timestamp{WallTime: 100, Logical: 1}},
 		Requests: []*pb.RequestUnion{
 			{Value: &pb.RequestUnion_Get{Get: &pb.GetRequest{
 				Key: []byte("cross-key"),

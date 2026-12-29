@@ -12,7 +12,6 @@ import (
 	pb "github.com/duchm1606/ducklingdb/internal/proto"
 	"github.com/duchm1606/ducklingdb/internal/storage/mvcc"
 	"github.com/duchm1606/ducklingdb/internal/util/hlc"
-	"google.golang.org/protobuf/proto"
 )
 
 // S6 — Snapshot policy + transport sizing + truncation constraint.
@@ -69,12 +68,12 @@ func (lt *leaderTracker) observe(t *testing.T, id uint64) {
 	lt.last = id
 }
 
-// proposeToLeader proposes data to whichever replica currently leads, retrying
+// proposeToLeader sends req to whichever replica currently leads, retrying
 // against the new leader if leadership moves. Leadership churn under load is
 // legitimate — a real client follows exactly this redirect (internal/client) —
 // so a test must not assume the node it first saw leading stays leader. lt
 // records each change.
-func proposeToLeader(t *testing.T, tr *gatedTransport, data []byte, lt *leaderTracker) {
+func proposeToLeader(t *testing.T, tr *gatedTransport, req *pb.BatchRequest, lt *leaderTracker) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -85,7 +84,7 @@ func proposeToLeader(t *testing.T, tr *gatedTransport, data []byte, lt *leaderTr
 		}
 		lt.observe(t, leader.id)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		err := leader.Propose(ctx, data)
+		_, err := leader.Send(ctx, req)
 		cancel()
 		if err == nil {
 			return
@@ -100,17 +99,7 @@ func proposeToLeader(t *testing.T, tr *gatedTransport, data []byte, lt *leaderTr
 
 func proposePutToLeader(t *testing.T, tr *gatedTransport, key, value []byte, lt *leaderTracker) {
 	t.Helper()
-	req := &pb.BatchRequest{
-		Header: &pb.Header{Timestamp: &pb.Timestamp{WallTime: time.Now().UnixNano()}},
-		Requests: []*pb.RequestUnion{{
-			Value: &pb.RequestUnion_Put{Put: &pb.PutRequest{Key: key, Value: &pb.Value{RawBytes: value}}},
-		}},
-	}
-	data, err := proto.Marshal(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	proposeToLeader(t, tr, data, lt)
+	proposeToLeader(t, tr, &pb.BatchRequest{Requests: []*pb.RequestUnion{put(string(key), string(value))}}, lt)
 }
 
 func proposePutNToLeader(t *testing.T, tr *gatedTransport, prefix string, n int, lt *leaderTracker) {
@@ -123,7 +112,7 @@ func proposePutNToLeader(t *testing.T, tr *gatedTransport, prefix string, n int,
 // replicaHasValue reports whether r's engine holds key with the given value.
 func replicaHasValue(r *Replica, key, want []byte) bool {
 	end := append(append([]byte{}, key...), 0x00)
-	kvs, err := mvcc.MVCCScan(r.batch.Engine(), key, end,
+	kvs, err := mvcc.MVCCScan(r.engine, key, end,
 		hlc.Timestamp{WallTime: time.Now().UnixNano()}, mvcc.ReadOptions{})
 	return err == nil && len(kvs) > 0 && bytes.Equal(kvs[0].Value, want)
 }

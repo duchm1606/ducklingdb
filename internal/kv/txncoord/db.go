@@ -1,0 +1,175 @@
+// Package txncoord runs transactions on behalf of the clients of a node.
+//
+// The node a client talks to coordinates its transactions, wherever the data is.
+// The coordinator keeps track of what a transaction has read and written, keeps it
+// alive, and commits it by changing a single record. If the coordinator disappears,
+// whoever comes across the transaction's intents finds out from that record what to
+// do about them.
+package txncoord
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"math"
+	"sync"
+	"time"
+
+	pb "github.com/duchm1606/ducklingdb/internal/proto"
+	"github.com/duchm1606/ducklingdb/internal/util/hlc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+const (
+	// attemptTimeout is how long to wait for an answer before asking again, perhaps
+	// another node. A leader that has lost its followers does not answer.
+	attemptTimeout = 3 * time.Second
+	maxBackoff     = 250 * time.Millisecond
+	// cleanupTimeout bounds the removal of a finished transaction's intents. Any that
+	// remain are dealt with by whoever needs the key.
+	cleanupTimeout = 10 * time.Second
+)
+
+// ErrClosed is returned once the DB has been closed.
+var ErrClosed = errors.New("txncoord: database is closed")
+
+// Sender delivers a batch to a node that can serve it. An error means that it is
+// unknown whether the batch took effect.
+type Sender interface {
+	Batch(ctx context.Context, req *pb.BatchRequest) (*pb.BatchResponse, error)
+}
+
+// DB starts transactions.
+type DB struct {
+	sender Sender
+	clock  *hlc.Clock
+
+	ctx     context.Context
+	cancel  context.CancelFunc
+	cleanup sync.WaitGroup
+}
+
+func NewDB(sender Sender, clock *hlc.Clock) *DB {
+	db := &DB{sender: sender, clock: clock}
+	db.ctx, db.cancel = context.WithCancel(context.Background())
+	return db
+}
+
+// Close abandons all transactions, as a crash would, and waits for background work
+// to stop.
+func (db *DB) Close() {
+	db.cancel()
+	db.cleanup.Wait()
+}
+
+// Run executes fn in a transaction and commits it. When the transaction conflicts
+// with others in a way that waiting cannot resolve, it is undone and fn is called
+// again, until that succeeds or ctx ends. fn must therefore have no side effects
+// other than through the transaction.
+//
+// If the error is ErrAmbiguousCommit, the transaction may have been committed. After
+// any other error it has not been.
+func (db *DB) Run(ctx context.Context, isolation pb.Isolation, fn func(context.Context, *Txn) error) error {
+	priority := int32(0)
+	for {
+		t := db.begin(isolation, priority)
+		err := fn(ctx, t)
+		if err == nil {
+			err = t.Commit(ctx)
+		}
+		if err == nil {
+			return nil
+		}
+		// Ask the transaction, too: fn may have wrapped the error beyond recognition.
+		retry := isRetry(err) || isRetry(t.err)
+		t.Rollback()
+		if !retry || ctx.Err() != nil {
+			return err
+		}
+		// Grow more important with every defeat, to not lose forever.
+		priority = t.meta.Priority
+		if priority < math.MaxInt32 {
+			priority++
+		}
+	}
+}
+
+// Begin starts a transaction that the caller has to commit or roll back.
+func (db *DB) Begin(isolation pb.Isolation) *Txn { return db.begin(isolation, 0) }
+
+func (db *DB) begin(isolation pb.Isolation, minPriority int32) *Txn {
+	var random [20]byte
+	rand.Read(random[:]) // never fails
+	now := db.clock.Now()
+	limit := now
+	limit.WallTime += int64(db.clock.MaxOffset())
+	return &Txn{
+		db:      db,
+		validAt: now,
+		writes:  make(map[string]struct{}),
+		meta: &pb.TxnMeta{
+			Id:             random[:16],
+			Isolation:      isolation,
+			Priority:       max(minPriority, int32(binary.BigEndian.Uint32(random[16:])>>1)),
+			ReadTimestamp:  pb.FromHLC(now),
+			WriteTimestamp: pb.FromHLC(now),
+			MaxTimestamp:   pb.FromHLC(limit),
+			Observed:       make(map[int32]*pb.Timestamp),
+		},
+	}
+}
+
+// send delivers a batch and returns the answer, repeating it for as long as there is
+// none. Everything a coordinator sends can be repeated safely.
+//
+// lost reports whether an attempt went unanswered. It may still be on its way, and
+// take effect at any time from now on.
+func (db *DB) send(ctx context.Context, req *pb.BatchRequest) (resp *pb.BatchResponse, lost bool, err error) {
+	for backoff := 10 * time.Millisecond; ; backoff = min(2*backoff, maxBackoff) {
+		resp, err = db.attempt(ctx, req)
+		if err == nil {
+			db.clock.Update(pb.ToHLC(resp.Now))
+			return resp, lost, nil
+		}
+		lost = true
+		if permanent(err) {
+			return nil, lost, err
+		}
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return nil, lost, ctx.Err()
+		case <-db.ctx.Done():
+			return nil, lost, ErrClosed
+		}
+	}
+}
+
+func (db *DB) attempt(ctx context.Context, req *pb.BatchRequest) (*pb.BatchResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, attemptTimeout)
+	defer cancel()
+	defer context.AfterFunc(db.ctx, cancel)()
+	return db.sender.Batch(ctx, req)
+}
+
+// permanent reports whether err is about the request rather than about reaching
+// someone who can serve it.
+func permanent(err error) bool {
+	switch status.Code(err) {
+	case codes.InvalidArgument, codes.ResourceExhausted, codes.Unimplemented:
+		return true
+	default:
+		return false
+	}
+}
+
+// inBackground runs fn unless the DB is closed, which also cancels fn's context.
+func (db *DB) inBackground(fn func(ctx context.Context)) {
+	db.cleanup.Go(func() {
+		ctx, cancel := context.WithTimeout(db.ctx, cleanupTimeout)
+		defer cancel()
+		fn(ctx)
+	})
+}

@@ -6,10 +6,11 @@ option go_package = "github.com/duchm1606/ducklingdb/internal/proto";
 
 import "internal/proto/data.proto";
 
-// Header carries per-batch metadata: the operation timestamp and an
-// optional transaction context. Every request in the batch inherits
-// these values unless it overrides them (not implemented yet).
+// Header applies to every request in a batch.
 message Header {
+  // When a batch without a transaction executes. The leader picks the current
+  // time if unset, and moves a write past anything it conflicts with; the
+  // response says where it ended up.
   Timestamp timestamp = 1;
   TxnMeta txn = 2;
 }
@@ -47,6 +48,73 @@ message ScanResponse {
   repeated KeyValue rows = 1;
 }
 
+// RefreshRequest checks that nothing in [start_key, end_key) has changed between
+// from and the transaction's read timestamp, which its coordinator has moved
+// forward. If something has, the transaction must retry.
+message RefreshRequest {
+  bytes start_key = 1;
+  bytes end_key = 2;
+  Timestamp from = 3;
+}
+
+message RefreshResponse {}
+
+// HeartbeatTxnRequest keeps the header's transaction from being taken for dead,
+// and learns whether someone else has aborted it.
+message HeartbeatTxnRequest {}
+
+message HeartbeatTxnResponse {
+  TxnStatus status = 1;
+}
+
+// EndTxnRequest commits or aborts the header's transaction and, at the same
+// instant, resolves the intents it may have on keys. Repeating it is safe.
+message EndTxnRequest {
+  bool commit = 1;
+  repeated bytes keys = 2;
+}
+
+message EndTxnResponse {
+  Timestamp commit_timestamp = 1;
+}
+
+// PushTxnRequest gets a transaction whose intent is in the way to give way. One
+// that is finished, or whose coordinator is gone, always does.
+message PushTxnRequest {
+  Intent intent = 1;
+  // A reader asks the other to commit above this timestamp. That is always
+  // granted. Unset for a writer, which needs the other to abort.
+  Timestamp above = 2;
+  // The writer asking: it wins if it outranks the other transaction.
+  bytes pusher_id = 3;
+  int32 pusher_priority = 4;
+}
+
+// PushTxnResponse says how to resolve the transaction's intents.
+message PushTxnResponse {
+  TxnStatus status = 1;
+  Timestamp write_timestamp = 2;
+}
+
+// ResolveIntentRequest carries out a transaction's outcome on one of its intents:
+// COMMITTED turns it into a regular version at the given timestamp, ABORTED
+// removes it, and PENDING moves it up to the timestamp. Does nothing if the
+// intent is no longer there.
+message ResolveIntentRequest {
+  bytes key = 1;
+  bytes txn_id = 2;
+  TxnStatus status = 3;
+  Timestamp timestamp = 4;
+}
+
+message ResolveIntentResponse {}
+
+// RemoveTxnRequest deletes the record of the header's transaction. Only its
+// coordinator may ask, once all intents are resolved.
+message RemoveTxnRequest {}
+
+message RemoveTxnResponse {}
+
 // --- Batch wrappers ---
 
 // RequestUnion wraps one KV operation. The oneof ensures exactly one
@@ -57,6 +125,12 @@ message RequestUnion {
     PutRequest put = 2;
     DeleteRequest delete = 3;
     ScanRequest scan = 4;
+    RefreshRequest refresh = 5;
+    HeartbeatTxnRequest heartbeat_txn = 6;
+    EndTxnRequest end_txn = 7;
+    PushTxnRequest push_txn = 8;
+    ResolveIntentRequest resolve_intent = 9;
+    RemoveTxnRequest remove_txn = 10;
   }
 }
 
@@ -68,26 +142,46 @@ message ResponseUnion {
     PutResponse put = 2;
     DeleteResponse delete = 3;
     ScanResponse scan = 4;
+    RefreshResponse refresh = 5;
+    HeartbeatTxnResponse heartbeat_txn = 6;
+    EndTxnResponse end_txn = 7;
+    PushTxnResponse push_txn = 8;
+    ResolveIntentResponse resolve_intent = 9;
+    RemoveTxnResponse remove_txn = 10;
   }
 }
 
-// BatchRequest bundles multiple KV operations into a single RPC call.
-// The server executes each request sequentially and returns responses
-// in the same order.
+// BatchRequest bundles KV operations. They execute in order, each seeing the
+// effects of the previous ones, and either all of them take effect or none.
 message BatchRequest {
   Header header = 1;
   repeated RequestUnion requests = 2;
 }
 
-// BatchResponse contains one response per request, in order. If any
-// request fails, the error field is set and remaining responses may
-// be absent.
+// BatchResponse contains one response per request, in order, unless error or
+// not_leader is set.
 message BatchResponse {
   repeated ResponseUnion responses = 1;
   Error error = 2;
   // Set (with responses empty) when this node is not the leader. The client
   // should redirect to leader_address. Same shape is returned by ExecSQL.
   NotLeaderError not_leader = 3;
+  // Where the writes were placed, which may be above what was asked for.
+  Timestamp write_timestamp = 4;
+  // The clock reading to remember in TxnMeta.observed, and whose it is.
+  int32 node_id = 5;
+  Timestamp observed = 6;
+  // The leader's clock when it answered. Passing it on keeps a client that talks
+  // to several nodes from seeing time run backwards.
+  Timestamp now = 7;
+}
+
+// Command is one entry of the Raft log.
+message Command {
+  // The leader's clock when it proposed the command. Replicas judge by it, not by
+  // their own clocks, whether a transaction has expired.
+  Timestamp now = 1;
+  BatchRequest batch = 2;
 }
 
 // NotLeaderError tells a client that reached a non-leader where the leader is,

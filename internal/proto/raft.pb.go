@@ -204,6 +204,7 @@ type RaftMessage struct {
 	Entries       []*RaftEntry           `protobuf:"bytes,11,rep,name=entries,proto3" json:"entries,omitempty"`
 	Snapshot      *RaftSnapshot          `protobuf:"bytes,12,opt,name=snapshot,proto3" json:"snapshot,omitempty"`               // populated for MsgSnap
 	ReadSeq       uint64                 `protobuf:"varint,13,opt,name=read_seq,json=readSeq,proto3" json:"read_seq,omitempty"` // ReadIndex request being confirmed (MsgHeartbeat, echoed in its response)
+	Clock         *Timestamp             `protobuf:"bytes,14,opt,name=clock,proto3" json:"clock,omitempty"`                     // sender's clock, see kvserver.Replica.Step
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -329,6 +330,13 @@ func (x *RaftMessage) GetReadSeq() uint64 {
 	return 0
 }
 
+func (x *RaftMessage) GetClock() *Timestamp {
+	if x != nil {
+		return x.Clock
+	}
+	return nil
+}
+
 // RaftMessageResponse is the empty acknowledgement from Step RPC.
 type RaftMessageResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -370,7 +378,7 @@ var File_internal_proto_raft_proto protoreflect.FileDescriptor
 
 const file_internal_proto_raft_proto_rawDesc = "" +
 	"\n" +
-	"\x19internal/proto/raft.proto\x12\x10ducklingdb.proto\"I\n" +
+	"\x19internal/proto/raft.proto\x12\x10ducklingdb.proto\x1a\x19internal/proto/data.proto\"I\n" +
 	"\tRaftEntry\x12\x12\n" +
 	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x14\n" +
 	"\x05index\x18\x02 \x01(\x04R\x05index\x12\x12\n" +
@@ -380,7 +388,7 @@ const file_internal_proto_raft_proto_rawDesc = "" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\"f\n" +
 	"\fRaftSnapshot\x12B\n" +
 	"\bmetadata\x18\x01 \x01(\v2&.ducklingdb.proto.RaftSnapshotMetadataR\bmetadata\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\"\x84\x03\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\"\xb7\x03\n" +
 	"\vRaftMessage\x12\x19\n" +
 	"\brange_id\x18\x01 \x01(\x04R\arangeId\x12\x12\n" +
 	"\x04from\x18\x02 \x01(\x04R\x04from\x12\x0e\n" +
@@ -396,7 +404,8 @@ const file_internal_proto_raft_proto_rawDesc = "" +
 	"rejectHint\x125\n" +
 	"\aentries\x18\v \x03(\v2\x1b.ducklingdb.proto.RaftEntryR\aentries\x12:\n" +
 	"\bsnapshot\x18\f \x01(\v2\x1e.ducklingdb.proto.RaftSnapshotR\bsnapshot\x12\x19\n" +
-	"\bread_seq\x18\r \x01(\x04R\areadSeq\"\x15\n" +
+	"\bread_seq\x18\r \x01(\x04R\areadSeq\x121\n" +
+	"\x05clock\x18\x0e \x01(\v2\x1b.ducklingdb.proto.TimestampR\x05clock\"\x15\n" +
 	"\x13RaftMessageResponseB0Z.github.com/duchm1606/ducklingdb/internal/protob\x06proto3"
 
 var (
@@ -418,16 +427,18 @@ var file_internal_proto_raft_proto_goTypes = []any{
 	(*RaftSnapshot)(nil),         // 2: ducklingdb.proto.RaftSnapshot
 	(*RaftMessage)(nil),          // 3: ducklingdb.proto.RaftMessage
 	(*RaftMessageResponse)(nil),  // 4: ducklingdb.proto.RaftMessageResponse
+	(*Timestamp)(nil),            // 5: ducklingdb.proto.Timestamp
 }
 var file_internal_proto_raft_proto_depIdxs = []int32{
 	1, // 0: ducklingdb.proto.RaftSnapshot.metadata:type_name -> ducklingdb.proto.RaftSnapshotMetadata
 	0, // 1: ducklingdb.proto.RaftMessage.entries:type_name -> ducklingdb.proto.RaftEntry
 	2, // 2: ducklingdb.proto.RaftMessage.snapshot:type_name -> ducklingdb.proto.RaftSnapshot
-	3, // [3:3] is the sub-list for method output_type
-	3, // [3:3] is the sub-list for method input_type
-	3, // [3:3] is the sub-list for extension type_name
-	3, // [3:3] is the sub-list for extension extendee
-	0, // [0:3] is the sub-list for field type_name
+	5, // 3: ducklingdb.proto.RaftMessage.clock:type_name -> ducklingdb.proto.Timestamp
+	4, // [4:4] is the sub-list for method output_type
+	4, // [4:4] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_internal_proto_raft_proto_init() }
@@ -435,6 +446,7 @@ func file_internal_proto_raft_proto_init() {
 	if File_internal_proto_raft_proto != nil {
 		return
 	}
+	file_internal_proto_data_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

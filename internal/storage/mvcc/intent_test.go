@@ -14,7 +14,7 @@ func TestResolveIntent_CommitSameTimestamp(t *testing.T) {
 	txn1 := TxnID{1}
 
 	// Write an intent at t=20.
-	MVCCPut(engine, []byte("A"), ts(20, 0), []byte("val"), &txn1)
+	MVCCPut(engine, []byte("A"), ts(20, 0), []byte("val"), &TxnMeta{ID: txn1})
 
 	// Commit at the same timestamp.
 	if err := MVCCResolveWriteIntent(engine, []byte("A"), txn1, TxnCommitted, ts(20, 0)); err != nil {
@@ -38,7 +38,7 @@ func TestResolveIntent_CommitPushedTimestamp(t *testing.T) {
 	txn1 := TxnID{1}
 
 	// Write intent at t=20, then commit at t=30 (timestamp pushed).
-	MVCCPut(engine, []byte("A"), ts(20, 0), []byte("val"), &txn1)
+	MVCCPut(engine, []byte("A"), ts(20, 0), []byte("val"), &TxnMeta{ID: txn1})
 
 	if err := MVCCResolveWriteIntent(engine, []byte("A"), txn1, TxnCommitted, ts(30, 0)); err != nil {
 		t.Fatal(err)
@@ -68,7 +68,7 @@ func TestResolveIntent_Abort_RevertsToPrevious(t *testing.T) {
 
 	// Write a committed version, then an intent.
 	MVCCPut(engine, []byte("A"), ts(10, 0), []byte("committed"), nil)
-	MVCCPut(engine, []byte("A"), ts(20, 0), []byte("intent"), &txn1)
+	MVCCPut(engine, []byte("A"), ts(20, 0), []byte("intent"), &TxnMeta{ID: txn1})
 
 	// Abort T1.
 	if err := MVCCResolveWriteIntent(engine, []byte("A"), txn1, TxnAborted, ts(0, 0)); err != nil {
@@ -92,7 +92,7 @@ func TestResolveIntent_Abort_NoPreviousVersion(t *testing.T) {
 	txn1 := TxnID{1}
 
 	// Write only an intent (no prior committed version).
-	MVCCPut(engine, []byte("A"), ts(20, 0), []byte("intent"), &txn1)
+	MVCCPut(engine, []byte("A"), ts(20, 0), []byte("intent"), &TxnMeta{ID: txn1})
 
 	// Abort T1.
 	if err := MVCCResolveWriteIntent(engine, []byte("A"), txn1, TxnAborted, ts(0, 0)); err != nil {
@@ -115,7 +115,7 @@ func TestResolveIntent_Abort_PreviousWasTombstone(t *testing.T) {
 	// Write a value, delete it, then write an intent.
 	MVCCPut(engine, []byte("A"), ts(10, 0), []byte("v1"), nil)
 	MVCCDelete(engine, []byte("A"), ts(20, 0), nil)
-	MVCCPut(engine, []byte("A"), ts(30, 0), []byte("intent"), &txn1)
+	MVCCPut(engine, []byte("A"), ts(30, 0), []byte("intent"), &TxnMeta{ID: txn1})
 
 	// Abort T1. Metadata should revert to the tombstone at t=20.
 	if err := MVCCResolveWriteIntent(engine, []byte("A"), txn1, TxnAborted, ts(0, 0)); err != nil {
@@ -145,7 +145,7 @@ func TestResolveIntent_WrongTxnIsNoop(t *testing.T) {
 	txn1 := TxnID{1}
 	txn2 := TxnID{2}
 
-	MVCCPut(engine, []byte("A"), ts(20, 0), []byte("intent"), &txn1)
+	MVCCPut(engine, []byte("A"), ts(20, 0), []byte("intent"), &TxnMeta{ID: txn1})
 
 	// Try to resolve with a different txn ID → should be a no-op.
 	if err := MVCCResolveWriteIntent(engine, []byte("A"), txn2, TxnCommitted, ts(20, 0)); err != nil {

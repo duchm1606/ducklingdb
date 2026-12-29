@@ -82,7 +82,6 @@ func TestBatchRequestAcrossNodes(t *testing.T) {
 
 	// Write via n1.
 	putReq := &pb.BatchRequest{
-		Header: &pb.Header{Timestamp: &pb.Timestamp{WallTime: 1}},
 		Requests: []*pb.RequestUnion{{
 			Value: &pb.RequestUnion_Put{Put: &pb.PutRequest{
 				Key:   []byte("integration-key"),
@@ -108,7 +107,6 @@ func TestBatchRequestAcrossNodes(t *testing.T) {
 
 	// Read it back.
 	getReq := &pb.BatchRequest{
-		Header: &pb.Header{Timestamp: &pb.Timestamp{WallTime: 1, Logical: 1}},
 		Requests: []*pb.RequestUnion{{
 			Value: &pb.RequestUnion_Get{Get: &pb.GetRequest{Key: []byte("integration-key")}},
 		}},

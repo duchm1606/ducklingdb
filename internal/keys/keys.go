@@ -21,3 +21,8 @@ func Local(name string) []byte {
 func IsLocal(key []byte) bool {
 	return bytes.HasPrefix(key, localPrefix)
 }
+
+// TxnRecord returns the key of the record that decides the transaction's fate.
+func TxnRecord(txnID []byte) []byte {
+	return append([]byte("\x00txn-"), txnID...)
+}

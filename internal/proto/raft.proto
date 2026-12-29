@@ -4,6 +4,8 @@ package ducklingdb.proto;
 
 option go_package = "github.com/duchm1606/ducklingdb/internal/proto";
 
+import "internal/proto/data.proto";
+
 // RaftEntry is one entry in the Raft log, carried over the wire.
 message RaftEntry {
   uint64 term  = 1;
@@ -38,6 +40,7 @@ message RaftMessage {
   repeated RaftEntry entries = 11;
   RaftSnapshot snapshot = 12; // populated for MsgSnap
   uint64 read_seq    = 13; // ReadIndex request being confirmed (MsgHeartbeat, echoed in its response)
+  Timestamp clock    = 14; // sender's clock, see kvserver.Replica.Step
 }
 
 // RaftMessageResponse is the empty acknowledgement from Step RPC.

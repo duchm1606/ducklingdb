@@ -238,12 +238,11 @@ func TestTxnMetaMarshalRoundTrip(t *testing.T) {
 
 	meta := &TxnMeta{
 		Id:             FromTxnID(txnID),
-		Status:         0, // PENDING
-		Isolation:      0, // SSI
-		ReadTimestamp:   FromHLC(hlc.Timestamp{WallTime: 100, Logical: 0}),
-		WriteTimestamp:  FromHLC(hlc.Timestamp{WallTime: 200, Logical: 5}),
-		MaxTimestamp:    FromHLC(hlc.Timestamp{WallTime: 600, Logical: 0}),
-		Priority:        42,
+		Isolation:      Isolation_SNAPSHOT,
+		ReadTimestamp:  FromHLC(hlc.Timestamp{WallTime: 100, Logical: 0}),
+		WriteTimestamp: FromHLC(hlc.Timestamp{WallTime: 200, Logical: 5}),
+		MaxTimestamp:   FromHLC(hlc.Timestamp{WallTime: 600, Logical: 0}),
+		Priority:       42,
 	}
 
 	data, err := pb.Marshal(meta)

@@ -1,6 +1,9 @@
 package hlc
 
-import "fmt"
+import (
+	"cmp"
+	"fmt"
+)
 
 // Timestamp is a hybrid logical clock timestamp: a wall-clock component in
 // nanoseconds plus a logical counter that breaks ties when two events share
@@ -17,6 +20,11 @@ type Timestamp struct {
 // IsEmpty returns true when the timestamp is the zero value.
 func (t Timestamp) IsEmpty() bool {
 	return t.WallTime == 0 && t.Logical == 0
+}
+
+// Compare returns -1, 0 or +1 depending on whether t is before, at or after other.
+func (t Timestamp) Compare(other Timestamp) int {
+	return cmp.Or(cmp.Compare(t.WallTime, other.WallTime), cmp.Compare(t.Logical, other.Logical))
 }
 
 // Less reports whether t strictly precedes other.

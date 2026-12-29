@@ -2,18 +2,15 @@ package kvserver
 
 import (
 	"bytes"
-	"context"
 	"os"
 	"sync"
 	"testing"
 	"time"
 
-	pb "github.com/duchm1606/ducklingdb/internal/proto"
 	"github.com/duchm1606/ducklingdb/internal/raft"
 	"github.com/duchm1606/ducklingdb/internal/storage/lsm"
 	"github.com/duchm1606/ducklingdb/internal/storage/mvcc"
 	"github.com/duchm1606/ducklingdb/internal/util/hlc"
-	"google.golang.org/protobuf/proto"
 )
 
 // gatedTransport delivers Raft messages between replicas but can drop messages
@@ -99,8 +96,7 @@ func newReplicaWithDir(t *testing.T, id uint64, peers []uint64,
 	clock := hlc.NewClock(hlc.SystemWallClock(), 500*time.Millisecond)
 	storage := raft.NewLSMLogStorage(eng)
 	rn := raft.NewRawNode(id, peers, storage)
-	bh := NewBatchHandler(eng, clock)
-	r := NewReplica(id, rn, storage, bh, tr.send)
+	r := NewReplica(id, rn, storage, eng, clock, tr.send)
 	tr.mu.Lock()
 	tr.replicas[id] = r
 	tr.mu.Unlock()
@@ -127,20 +123,8 @@ func waitForLeader(t *testing.T, tr *gatedTransport, timeout time.Duration) *Rep
 
 func proposePut(t *testing.T, r *Replica, key, value []byte) {
 	t.Helper()
-	req := &pb.BatchRequest{
-		Header: &pb.Header{Timestamp: &pb.Timestamp{WallTime: time.Now().UnixNano()}},
-		Requests: []*pb.RequestUnion{{
-			Value: &pb.RequestUnion_Put{Put: &pb.PutRequest{
-				Key:   key,
-				Value: &pb.Value{RawBytes: value},
-			}},
-		}},
-	}
-	data, _ := proto.Marshal(req)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if err := r.Propose(ctx, data); err != nil {
-		t.Fatalf("propose failed: %v", err)
+	if resp, err := send(t, r, put(string(key), string(value))); err != nil || resp.Error != nil {
+		t.Fatalf("put failed: %v, %v", err, resp.GetError())
 	}
 }
 
@@ -214,7 +198,7 @@ func TestSnapshotE2ELaggingFollowerRecovers(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	caughtUp := false
 	for time.Now().Before(deadline) {
-		eng := follower.batch.Engine()
+		eng := follower.engine
 		// Check for the most recent write (postpartition-j).
 		kvs, err := mvcc.MVCCScan(eng,
 			[]byte("postpartition-j"),
@@ -232,7 +216,7 @@ func TestSnapshotE2ELaggingFollowerRecovers(t *testing.T) {
 	}
 
 	// Also verify baseline is visible (was committed before partition).
-	kvs, err := mvcc.MVCCScan(follower.batch.Engine(),
+	kvs, err := mvcc.MVCCScan(follower.engine,
 		[]byte("baseline"),
 		[]byte("baseline\x00"),
 		hlc.Timestamp{WallTime: time.Now().UnixNano()},

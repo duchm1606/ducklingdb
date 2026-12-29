@@ -24,6 +24,9 @@ func NewWriteBuffer(base storage.Engine) *WriteBuffer {
 	return &WriteBuffer{base: base, mem: NewMemTable()}
 }
 
+// Empty reports whether nothing has been written.
+func (w *WriteBuffer) Empty() bool { return w.mem.Len() == 0 }
+
 // StageInto adds every buffered write to b.
 func (w *WriteBuffer) StageInto(b storage.Batch) {
 	it := w.mem.NewIterator()

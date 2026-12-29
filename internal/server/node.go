@@ -13,9 +13,11 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/duchm1606/ducklingdb/internal/client"
 	"github.com/duchm1606/ducklingdb/internal/gossip"
 	"github.com/duchm1606/ducklingdb/internal/kv/kvserver"
 	"github.com/duchm1606/ducklingdb/internal/kv/kvserver/liveness"
+	"github.com/duchm1606/ducklingdb/internal/kv/txncoord"
 	pb "github.com/duchm1606/ducklingdb/internal/proto"
 	"github.com/duchm1606/ducklingdb/internal/raft"
 	"github.com/duchm1606/ducklingdb/internal/rpc"
@@ -55,6 +57,8 @@ type Node struct {
 	liveness     *liveness.NodeLiveness
 	clockMonitor *rpc.RemoteClockMonitor
 	stopper      *Stopper
+	kvClient     *client.Client // reaches the leader, which may be this node
+	db           *txncoord.DB
 
 	heartbeatInterval time.Duration
 
@@ -150,6 +154,9 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		peerResolveTimeout: defaultPeerResolveTimeout,
 	}
 
+	n.kvClient = client.New(append([]string{srv.Addr()}, cfg.Peers...)...)
+	n.db = txncoord.NewDB(n.kvClient, clock)
+
 	// Seed own address into the map.
 	n.addrMu.Lock()
 	n.addrToNodeID[nodeAddr] = uint64(nodeID)
@@ -169,7 +176,6 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	allocator := newNodeIDAllocator(engine, clusterID)
 	svc := &nodeServer{
 		heartbeat: rpc.NewHeartbeatService(clock, int32(nodeID)),
-		batch:     kvserver.NewBatchHandler(engine, clock),
 		allocator: allocator,
 		clusterID: clusterID,
 		node:      n,
@@ -219,7 +225,16 @@ func (n *Node) startRaftReplica() {
 			n.addrToNodeID[addr] = ids[i]
 		}
 		n.addrMu.Unlock()
-		n.initReplica(ids)
+		n.stopper.RunWorker(func() {
+			// Before we went down we may have helped a leader serve a read at a
+			// timestamp our clock has not reached yet. Taking part in elections before
+			// then could give the group a leader that writes below that read.
+			select {
+			case <-time.After(n.clock.MaxOffset()):
+				n.initReplica(ids)
+			case <-n.stopper.ShouldStop():
+			}
+		})
 		return
 	}
 	n.stopper.RunWorker(func() {
@@ -255,9 +270,8 @@ func (n *Node) initReplica(peerIDs []uint64) {
 	log.Printf("[raft] starting replica id=%d peers=%v", n.id, peerIDs)
 	storage := raft.NewLSMLogStorage(n.engine)
 	rn := raft.NewRawNode(uint64(n.id), peerIDs, storage)
-	bh := kvserver.NewBatchHandler(n.engine, n.clock)
 	transport := newRaftTransport(uint64(n.id), n.nodeAddress, n.rpcContext, n.stopper)
-	r := kvserver.NewReplica(uint64(n.id), rn, storage, bh, transport.send)
+	r := kvserver.NewReplica(uint64(n.id), rn, storage, n.engine, n.clock, transport.send)
 	n.replicaMu.Lock()
 	n.replica = r
 	n.replicaMu.Unlock()
@@ -342,6 +356,8 @@ func (n *Node) measurePeerOffsets() {
 }
 
 func (n *Node) Stop() {
+	n.db.Close()
+	n.kvClient.Close()
 	// Order matters. Background workers go first, because one of them creates
 	// the replica: afterwards there either is one or never will be. Then the
 	// replica, whose loop writes to the engine, and the engine last.
@@ -369,8 +385,8 @@ func normalizeAddr(addr string) string {
 	return addr
 }
 
-func (n *Node) NodeID() NodeID                        { return n.id }
-func (n *Node) ClusterID() ClusterID                  { return n.clusterID }
+func (n *Node) NodeID() NodeID       { return n.id }
+func (n *Node) ClusterID() ClusterID { return n.clusterID }
 
 // nodeAddress resolves a NodeID to a dialable address via the gossiped node
 // descriptors. Returns "" when the node is unknown (id 0, or not yet observed in
@@ -398,10 +414,12 @@ func (n *Node) Liveness() *liveness.NodeLiveness      { return n.liveness }
 func (n *Node) ClockMonitor() *rpc.RemoteClockMonitor { return n.clockMonitor }
 func (n *Node) Stopper() *Stopper                     { return n.stopper }
 
+// DB runs transactions with this node as their coordinator.
+func (n *Node) DB() *txncoord.DB { return n.db }
+
 type nodeServer struct {
 	pb.UnimplementedInternalServer
 	heartbeat *rpc.HeartbeatService
-	batch     *kvserver.BatchHandler
 	allocator *NodeIDAllocator
 	clusterID ClusterID
 	node      *Node
@@ -422,55 +440,13 @@ func (s *nodeServer) Heartbeat(ctx context.Context, req *pb.PingRequest) (*pb.Pi
 // SQLResponse.Error; that split is unified here (S7).
 var errReplicaNotReady = status.Error(codes.Unavailable, "raft replica not ready on this node")
 
-// errMixedBatch rejects a batch containing both reads and writes.
-//
-// Such a batch would take the Raft path, and the response is rebuilt from the
-// request shape — so a Get inside it would come back as an empty PutResponse
-// and the read result would be silently lost. Refusing is better than returning
-// a wrong-shaped answer. (Supporting them properly means returning the real
-// BatchResponse produced on the apply path back to the waiting proposer.)
-var errMixedBatch = errors.New("batch mixes reads and writes; send them separately")
-
-// batchKind classifies a batch. Read-only batches are served from the local
-// engine; anything that mutates state must go through Raft.
-func batchKind(req *pb.BatchRequest) (hasRead, hasWrite bool) {
-	for _, ru := range req.Requests {
-		switch ru.Value.(type) {
-		case *pb.RequestUnion_Get, *pb.RequestUnion_Scan:
-			hasRead = true
-		default:
-			hasWrite = true
-		}
-	}
-	return hasRead, hasWrite
-}
-
-// writeBatchResponse builds the response for a batch that was applied through
-// Raft. Put and Delete carry no payload, so the response mirrors the request's
-// shape.
-func writeBatchResponse(req *pb.BatchRequest) *pb.BatchResponse {
-	resp := &pb.BatchResponse{Responses: make([]*pb.ResponseUnion, 0, len(req.Requests))}
-	for _, ru := range req.Requests {
-		switch ru.Value.(type) {
-		case *pb.RequestUnion_Delete:
-			resp.Responses = append(resp.Responses, &pb.ResponseUnion{
-				Value: &pb.ResponseUnion_Delete{Delete: &pb.DeleteResponse{}}})
-		default:
-			resp.Responses = append(resp.Responses, &pb.ResponseUnion{
-				Value: &pb.ResponseUnion_Put{Put: &pb.PutResponse{}}})
-		}
-	}
-	return resp
-}
-
-// notLeader returns a populated NotLeaderError when this node is not the leader
-// of r's group, or nil when it is. Both Batch and ExecSQL route through it so
-// the two entry points emit the identical redirect shape — the leader's ID and,
-// when gossip has resolved it, a dialable address.
-func (s *nodeServer) notLeader(r *kvserver.Replica) *pb.NotLeaderError {
+// redirect points the client to the leader. It leaves the address empty if this
+// node does not know the leader, as during an election; the client then waits and
+// tries again.
+func (s *nodeServer) redirect(r *kvserver.Replica) *pb.NotLeaderError {
 	leader := r.Lead()
 	if leader == uint64(s.node.NodeID()) {
-		return nil
+		return &pb.NotLeaderError{} // we were asked before our term began, or after it ended
 	}
 	return &pb.NotLeaderError{
 		LeaderNodeId:  leader,
@@ -478,67 +454,30 @@ func (s *nodeServer) notLeader(r *kvserver.Replica) *pb.NotLeaderError {
 	}
 }
 
-// redirectFor returns the redirect to send when err says leadership was lost
-// after the entry gate had passed, or nil for any other error. The address may
-// be empty: during an election nobody knows the new leader yet, and the client
-// waits and retries.
-func (s *nodeServer) redirectFor(r *kvserver.Replica, err error) *pb.NotLeaderError {
-	if !errors.Is(err, kvserver.ErrNotLeader) {
-		return nil
+// unavailable reports that a request got no answer although nothing was wrong with
+// it, using the code that tells clients so.
+func unavailable(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return status.FromContextError(err).Err()
 	}
-	if nl := s.notLeader(r); nl != nil {
-		return nl
-	}
-	return &pb.NotLeaderError{}
+	return status.Error(codes.Unavailable, err.Error())
 }
 
-// Batch serves the public KV API.
-//
-// Leader-only: both reads and writes are served exclusively by the leader, so a
-// follower can no longer return a stale read — it redirects the client to the
-// leader instead (M4.9). Writes are proposed to Raft and acknowledged only once
-// committed and applied.
+// Batch serves the KV API. Only the leader does; see kvserver.Replica.Send.
 func (s *nodeServer) Batch(ctx context.Context, req *pb.BatchRequest) (*pb.BatchResponse, error) {
-	hasRead, hasWrite := batchKind(req)
-	if hasRead && hasWrite {
-		return nil, errMixedBatch
-	}
 	r := s.node.getReplica()
 	if r == nil {
 		return nil, errReplicaNotReady
 	}
-	if nl := s.notLeader(r); nl != nil {
-		return &pb.BatchResponse{NotLeader: nl}, nil
+	resp, err := r.Send(ctx, req)
+	switch {
+	case errors.Is(err, kvserver.ErrNotLeader):
+		return &pb.BatchResponse{NotLeader: s.redirect(r)}, nil
+	case err != nil:
+		return nil, unavailable(err)
+	default:
+		return resp, nil
 	}
-	if !hasWrite {
-		if err := r.ReadBarrier(ctx); err != nil {
-			if nl := s.redirectFor(r, err); nl != nil {
-				return &pb.BatchResponse{NotLeader: nl}, nil
-			}
-			return nil, err
-		}
-		return s.batch.Batch(ctx, req)
-	}
-	data, err := proto.Marshal(req)
-	if err != nil {
-		return nil, err
-	}
-	if err := r.Propose(ctx, data); err != nil {
-		// A deterministic request failure is a client-level error, not a
-		// transport failure: keep returning it in-band as resp.Error, the way
-		// the direct-MVCC path used to, so existing callers still work.
-		var reqErr *kvserver.RequestError
-		if errors.As(err, &reqErr) {
-			return &pb.BatchResponse{Error: &pb.Error{Message: reqErr.Message}}, nil
-		}
-		// Leadership was lost between the gate above and Propose (rare race):
-		// surface the same typed redirect rather than a bare transport error.
-		if nl := s.redirectFor(r, err); nl != nil {
-			return &pb.BatchResponse{NotLeader: nl}, nil
-		}
-		return nil, err
-	}
-	return writeBatchResponse(req), nil
 }
 
 func (s *nodeServer) AllocateNodeID(_ context.Context, _ *pb.AllocateNodeIDRequest) (*pb.AllocateNodeIDResponse, error) {
@@ -560,30 +499,21 @@ func (s *nodeServer) ExecSQL(ctx context.Context, req *pb.SQLRequest) (*pb.SQLRe
 		// a transport error (codes.Unavailable), the same way Batch does.
 		return nil, errReplicaNotReady
 	}
-	// Leader-only (M4.9): reject reads and writes on a follower. The formatted
-	// "not the leader (leader is node N)" string the sender used to return is
-	// gone — both entry points now emit the same typed NotLeaderError.
-	if nl := s.notLeader(r); nl != nil {
-		return &pb.SQLResponse{NotLeader: nl}, nil
-	}
 	// Every statement reads: a SELECT its rows, a write the table's schema.
 	if err := r.ReadBarrier(ctx); err != nil {
-		if nl := s.redirectFor(r, err); nl != nil {
-			return &pb.SQLResponse{NotLeader: nl}, nil
+		if errors.Is(err, kvserver.ErrNotLeader) {
+			return &pb.SQLResponse{NotLeader: s.redirect(r)}, nil
 		}
-		return nil, err
+		return nil, unavailable(err)
 	}
 	// Use the RPC's context, not the executor's: when the client gives up on a
 	// write that cannot reach a quorum, the server should stop waiting too.
 	sender := func(_ context.Context, batch *pb.BatchRequest) (*pb.BatchResponse, error) {
-		data, err := proto.Marshal(batch)
-		if err != nil {
-			return nil, err
+		resp, err := r.Send(ctx, batch)
+		if err == nil && resp.Error != nil {
+			err = errors.New(resp.Error.Message)
 		}
-		if err := r.Propose(ctx, data); err != nil {
-			return nil, err
-		}
-		return &pb.BatchResponse{}, nil
+		return resp, err
 	}
 	exec := executor.NewWithSender(s.node.engine, s.node.clock, sender)
 
@@ -591,8 +521,8 @@ func (s *nodeServer) ExecSQL(ctx context.Context, req *pb.SQLRequest) (*pb.SQLRe
 	if err != nil {
 		// Leadership lost mid-execution (rare race): same typed redirect as the
 		// entry gate, not a bare string.
-		if nl := s.redirectFor(r, err); nl != nil {
-			return &pb.SQLResponse{NotLeader: nl}, nil
+		if errors.Is(err, kvserver.ErrNotLeader) {
+			return &pb.SQLResponse{NotLeader: s.redirect(r)}, nil
 		}
 		return &pb.SQLResponse{Error: err.Error()}, nil
 	}

@@ -33,13 +33,12 @@ func TestMetadata_RoundTrip_NoIntent(t *testing.T) {
 func TestMetadata_RoundTrip_WithIntent(t *testing.T) {
 	t.Parallel()
 
-	txn := TxnID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	txn := TxnMeta{ID: TxnID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, Priority: 7, ActiveSince: ts(1_000_000, 3), Seq: 4}
 	m := MVCCMetadata{
-		Timestamp:    ts(2_000_000, 0),
-		Txn:          &txn,
-		TxnTimestamp: ts(2_000_000, 5),
-		KeyBytes:     4,
-		ValBytes:     100,
+		Timestamp: ts(2_000_000, 0),
+		Txn:       &txn,
+		KeyBytes:  4,
+		ValBytes:  100,
 	}
 	data, err := m.Encode()
 	if err != nil {
@@ -51,9 +50,6 @@ func TestMetadata_RoundTrip_WithIntent(t *testing.T) {
 	}
 	if got.Txn == nil || *got.Txn != txn {
 		t.Fatalf("txn round trip failed: got %v", got.Txn)
-	}
-	if !got.TxnTimestamp.Equal(m.TxnTimestamp) {
-		t.Fatalf("TxnTimestamp lost: got %v, want %v", got.TxnTimestamp, m.TxnTimestamp)
 	}
 	if !got.HasIntent() {
 		t.Fatal("HasIntent must be true with non-zero Txn")

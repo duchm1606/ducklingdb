@@ -11,7 +11,6 @@ import (
 	"github.com/duchm1606/ducklingdb/internal/storage/lsm"
 	"github.com/duchm1606/ducklingdb/internal/storage/mvcc"
 	"github.com/duchm1606/ducklingdb/internal/util/hlc"
-	"google.golang.org/protobuf/proto"
 )
 
 // testTransport delivers Raft messages in-process between replicas.
@@ -41,52 +40,27 @@ func newTestReplica(t *testing.T, id uint64, peers []uint64, tr *testTransport) 
 	clock := hlc.NewClock(hlc.SystemWallClock(), 500*time.Millisecond)
 	storage := raft.NewLSMLogStorage(eng)
 	rn := raft.NewRawNode(id, peers, storage)
-	bh := NewBatchHandler(eng, clock)
-
-	r := NewReplica(id, rn, storage, bh, tr.send)
+	r := NewReplica(id, rn, storage, eng, clock, tr.send)
 	tr.replicas[id] = r
 	return r
 }
 
-// TestApplyErrorIsNotSwallowed pins that a command which fails to apply to the
-// state machine is reported, rather than being logged and reported as success.
-//
-// BatchHandler.Batch never returns a non-nil error: per-request failures are
-// placed in resp.Error and the error return is nil. applyEntry only checked the
-// error return, so a command that failed on every replica still signalled its
-// proposer with nil. On a follower there is no proposer at all, so a
-// deterministic apply failure left that replica silently divergent.
-func TestApplyErrorIsNotSwallowed(t *testing.T) {
-	tr := &testTransport{replicas: make(map[uint64]*Replica)}
-	r := newTestReplica(t, 1, []uint64{1}, tr)
-	r.Start()
-	t.Cleanup(r.Stop)
+// put returns a request to write value at key.
+func put(key, value string) *pb.RequestUnion {
+	return &pb.RequestUnion{Value: &pb.RequestUnion_Put{Put: &pb.PutRequest{
+		Key: []byte(key), Value: &pb.Value{RawBytes: []byte(value)}}}}
+}
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && r.Lead() != r.id {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if r.Lead() != r.id {
-		t.Fatal("replica did not become leader")
-	}
+func get(key string) *pb.RequestUnion {
+	return &pb.RequestUnion{Value: &pb.RequestUnion_Get{Get: &pb.GetRequest{Key: []byte(key)}}}
+}
 
-	// A RequestUnion with no Value set hits executeSingle's default branch and
-	// fails with "unknown request type".
-	req := &pb.BatchRequest{
-		Header:   &pb.Header{Timestamp: &pb.Timestamp{WallTime: time.Now().UnixNano()}},
-		Requests: []*pb.RequestUnion{{}},
-	}
-	data, err := proto.Marshal(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+// send runs reqs on r as one batch without a transaction.
+func send(t *testing.T, r *Replica, reqs ...*pb.RequestUnion) (*pb.BatchResponse, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	if err := r.Propose(ctx, data); err == nil {
-		t.Fatal("command failed to apply to the state machine, but Propose reported success")
-	}
+	return r.Send(ctx, &pb.BatchRequest{Requests: reqs})
 }
 
 func TestReplicaProposalApplied(t *testing.T) {
@@ -137,12 +111,10 @@ func TestReplicaProposalApplied(t *testing.T) {
 			}},
 		}},
 	}
-	data, _ := proto.Marshal(req)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := leaderReplica.Propose(ctx, data); err != nil {
-		t.Fatalf("propose failed: %v", err)
+	if resp, err := leaderReplica.Send(ctx, req); err != nil || resp.Error != nil {
+		t.Fatalf("send failed: %v, %v", err, resp.GetError())
 	}
 
 	// Wait for all replicas to apply the committed entry
@@ -151,7 +123,7 @@ func TestReplicaProposalApplied(t *testing.T) {
 	// Verify all replicas have the key via MVCC scan
 	for id, r := range tr.replicas {
 		kvs, err := mvcc.MVCCScan(
-			r.batch.Engine(),
+			r.engine,
 			[]byte("testkey"),
 			[]byte("testkey\x00"),
 			hlc.Timestamp{WallTime: time.Now().UnixNano()},
@@ -171,36 +143,23 @@ func TestReplicaProposalApplied(t *testing.T) {
 	}
 }
 
-// TestApplyMachineryFailureCountsAsDivergence pins the other half of the apply
-// error split: a malformed entry is an apply-machinery failure, so it must be
-// counted. Every peer will apply that entry successfully or not at all, and a
-// replica that cannot decode it is genuinely behind.
-//
-// The counter used to be incremented only in the branch where unmarshal
-// succeeded — so the one failure mode that really is divergence was the one it
-// missed.
-func TestApplyMachineryFailureCountsAsDivergence(t *testing.T) {
-	tr := &testTransport{replicas: make(map[uint64]*Replica)}
-	r := newTestReplica(t, 1, []uint64{1}, tr)
+// An entry this replica cannot decode has been applied by its peers. Skipping it
+// would leave the replica silently different from them, so it must stop, and must not
+// record the entry as applied.
+func TestUndecodableEntryHaltsReplica(t *testing.T) {
+	r := newTestReplica(t, 1, []uint64{1, 2, 3}, &testTransport{replicas: map[uint64]*Replica{}})
 	r.Start()
 	t.Cleanup(r.Stop)
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && r.Lead() != r.id {
-		time.Sleep(10 * time.Millisecond)
+	r.Step(raft.Message{Type: raft.MsgApp, From: 2, To: 1, Term: 5, Commit: 1,
+		Entries: []raft.Entry{{Term: 5, Index: 1, Data: []byte{0x00, 0x01, 0x02}}}})
+	select {
+	case <-r.ctx.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("the replica went on after an entry it could not decode")
 	}
-	if r.Lead() != r.id {
-		t.Fatal("replica did not become leader")
-	}
-
-	// Not a valid BatchRequest encoding: field number 0 is illegal in protobuf.
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if err := r.Propose(ctx, []byte{0x00, 0x01, 0x02}); err == nil {
-		t.Fatal("proposing an undecodable entry should report an error")
-	}
-
-	if got := r.ApplyErrorCount(); got == 0 {
-		t.Fatal("an entry that failed to decode must be counted as possible divergence")
+	r.Stop()
+	if applied, err := r.storage.LoadApplied(); err != nil || applied != 0 {
+		t.Errorf("applied index = %d, %v; want 0", applied, err)
 	}
 }

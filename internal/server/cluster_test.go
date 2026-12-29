@@ -212,6 +212,9 @@ func TestRaftMessageSurvivesTheWire(t *testing.T) {
 		case reflect.Uint8, reflect.Uint64:
 			v.SetUint(next)
 			next++
+		case reflect.Int32, reflect.Int64:
+			v.SetInt(int64(next))
+			next++
 		default:
 			t.Fatalf("teach this test about %s", v.Type())
 		}

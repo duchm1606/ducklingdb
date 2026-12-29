@@ -76,12 +76,12 @@ func TestMVCCPut_OwnIntentAtSameTimestamp_Succeeds(t *testing.T) {
 	txn := TxnID{1}
 
 	// First write from this txn at t=100 creates an intent.
-	if err := MVCCPut(engine, []byte("k"), hlc.Timestamp{WallTime: 100}, []byte("v"), &txn); err != nil {
+	if err := MVCCPut(engine, []byte("k"), hlc.Timestamp{WallTime: 100}, []byte("v"), &TxnMeta{ID: txn}); err != nil {
 		t.Fatalf("first put: %v", err)
 	}
 	// Second write from the same txn at the same timestamp should succeed —
 	// the own-intent path skips the too-old check.
-	if err := MVCCPut(engine, []byte("k"), hlc.Timestamp{WallTime: 100}, []byte("v'"), &txn); err != nil {
+	if err := MVCCPut(engine, []byte("k"), hlc.Timestamp{WallTime: 100}, []byte("v'"), &TxnMeta{ID: txn}); err != nil {
 		t.Fatalf("second put from same txn: %v", err)
 	}
 }
@@ -108,7 +108,7 @@ func TestMVCCPushIntent_PushesIntentForward(t *testing.T) {
 	txn := TxnID{1}
 
 	// Intent at t=100.
-	if err := MVCCPut(engine, []byte("k"), hlc.Timestamp{WallTime: 100}, []byte("v"), &txn); err != nil {
+	if err := MVCCPut(engine, []byte("k"), hlc.Timestamp{WallTime: 100}, []byte("v"), &TxnMeta{ID: txn}); err != nil {
 		t.Fatalf("seed intent: %v", err)
 	}
 
@@ -126,14 +126,11 @@ func TestMVCCPushIntent_PushesIntentForward(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if meta.TxnTimestamp != (hlc.Timestamp{WallTime: 200}) {
-		t.Fatalf("TxnTimestamp = %v, want 200", meta.TxnTimestamp)
-	}
 	if meta.Timestamp != (hlc.Timestamp{WallTime: 200}) {
 		t.Fatalf("Timestamp = %v, want 200", meta.Timestamp)
 	}
 	// Intent is still owned by the same txn.
-	if !meta.HasIntent() || *meta.Txn != txn {
+	if !meta.HasIntent() || meta.Txn.ID != txn {
 		t.Fatalf("intent owner changed: %+v", meta.Txn)
 	}
 
@@ -165,7 +162,7 @@ func TestMVCCPushIntent_MakesIntentInvisibleToOlderReads(t *testing.T) {
 	if err := MVCCPut(engine, []byte("k"), hlc.Timestamp{WallTime: 50}, []byte("committed"), nil); err != nil {
 		t.Fatalf("seed committed: %v", err)
 	}
-	if err := MVCCPut(engine, []byte("k"), hlc.Timestamp{WallTime: 100}, []byte("intent"), &txn); err != nil {
+	if err := MVCCPut(engine, []byte("k"), hlc.Timestamp{WallTime: 100}, []byte("intent"), &TxnMeta{ID: txn}); err != nil {
 		t.Fatalf("seed intent: %v", err)
 	}
 
@@ -195,7 +192,7 @@ func TestMVCCPushIntent_BackwardPush_NoOp(t *testing.T) {
 
 	engine := newTestEngine(t)
 	txn := TxnID{1}
-	if err := MVCCPut(engine, []byte("k"), hlc.Timestamp{WallTime: 100}, []byte("v"), &txn); err != nil {
+	if err := MVCCPut(engine, []byte("k"), hlc.Timestamp{WallTime: 100}, []byte("v"), &TxnMeta{ID: txn}); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	// Attempt to push backward — must be a no-op, not an error.
@@ -205,8 +202,8 @@ func TestMVCCPushIntent_BackwardPush_NoOp(t *testing.T) {
 	// Metadata still at 100.
 	metaVal, _ := engine.Get(EncodeMeta([]byte("k")))
 	meta, _ := DecodeMetadata(metaVal)
-	if meta.TxnTimestamp != (hlc.Timestamp{WallTime: 100}) {
-		t.Fatalf("TxnTimestamp = %v, want 100 (push backward ignored)", meta.TxnTimestamp)
+	if meta.Timestamp != (hlc.Timestamp{WallTime: 100}) {
+		t.Fatalf("Timestamp = %v, want 100 (push backward ignored)", meta.Timestamp)
 	}
 }
 
@@ -217,7 +214,7 @@ func TestMVCCPushIntent_DifferentTxn_NoOp(t *testing.T) {
 	txnA := TxnID{1}
 	txnB := TxnID{2}
 
-	if err := MVCCPut(engine, []byte("k"), hlc.Timestamp{WallTime: 100}, []byte("v"), &txnA); err != nil {
+	if err := MVCCPut(engine, []byte("k"), hlc.Timestamp{WallTime: 100}, []byte("v"), &TxnMeta{ID: txnA}); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	// Push attempted by txnB — not the owner. Must be a no-op.
@@ -226,8 +223,8 @@ func TestMVCCPushIntent_DifferentTxn_NoOp(t *testing.T) {
 	}
 	metaVal, _ := engine.Get(EncodeMeta([]byte("k")))
 	meta, _ := DecodeMetadata(metaVal)
-	if meta.TxnTimestamp != (hlc.Timestamp{WallTime: 100}) {
-		t.Fatalf("TxnTimestamp = %v, want 100 (push by non-owner ignored)", meta.TxnTimestamp)
+	if meta.Timestamp != (hlc.Timestamp{WallTime: 100}) {
+		t.Fatalf("Timestamp = %v, want 100 (push by non-owner ignored)", meta.Timestamp)
 	}
 }
 

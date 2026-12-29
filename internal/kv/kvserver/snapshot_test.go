@@ -15,7 +15,6 @@ import (
 	"github.com/duchm1606/ducklingdb/internal/storage/lsm"
 	"github.com/duchm1606/ducklingdb/internal/storage/mvcc"
 	"github.com/duchm1606/ducklingdb/internal/util/hlc"
-	"google.golang.org/protobuf/proto"
 )
 
 func newTestEngine(t *testing.T) *lsm.LSMEngine {
@@ -168,9 +167,8 @@ func TestReplicaInstallSnapshot(t *testing.T) {
 	dst := newTestEngine(t)
 	clock := hlc.NewClock(hlc.SystemWallClock(), 500*time.Millisecond)
 	storage := raft.NewLSMLogStorage(dst)
-	bh := NewBatchHandler(dst, clock)
 	rn := raft.NewRawNode(1, []uint64{1, 2}, storage)
-	r := NewReplica(1, rn, storage, bh, func([]raft.Message) {})
+	r := NewReplica(1, rn, storage, dst, clock, func([]raft.Message) {})
 
 	// Seed dst with a stale key that should be wiped on snapshot install.
 	dst.Put([]byte("stale-key"), []byte("should-be-gone"))
@@ -272,17 +270,7 @@ func TestCreateSnapshotRoutesThroughReadyLoop(t *testing.T) {
 			before := r.AppliedIndex()
 
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			req := &pb.BatchRequest{
-				Header: &pb.Header{Timestamp: &pb.Timestamp{WallTime: time.Now().UnixNano()}},
-				Requests: []*pb.RequestUnion{{
-					Value: &pb.RequestUnion_Put{Put: &pb.PutRequest{
-						Key:   []byte(key),
-						Value: &pb.Value{RawBytes: []byte("v")},
-					}},
-				}},
-			}
-			data, _ := proto.Marshal(req)
-			err := r.Propose(ctx, data)
+			_, err := r.Send(ctx, &pb.BatchRequest{Requests: []*pb.RequestUnion{put(key, "v")}})
 			cancel()
 			if err == nil {
 				mu.Lock()
@@ -408,7 +396,6 @@ func TestCreateSnapshotPersistsAndCompacts(t *testing.T) {
 	eng := newTestEngine(t)
 	clock := hlc.NewClock(hlc.SystemWallClock(), 500*time.Millisecond)
 	storage := raft.NewLSMLogStorage(eng)
-	bh := NewBatchHandler(eng, clock)
 
 	// Populate the log and the durable applied watermark *before* constructing
 	// the RawNode, which restores its applied index from storage. The snapshot
@@ -430,7 +417,7 @@ func TestCreateSnapshotPersistsAndCompacts(t *testing.T) {
 	eng.Put([]byte("user-k"), []byte("user-v"))
 
 	rn := raft.NewRawNode(1, []uint64{1}, storage)
-	r := NewReplica(1, rn, storage, bh, func([]raft.Message) {})
+	r := NewReplica(1, rn, storage, eng, clock, func([]raft.Message) {})
 	if got := rn.Applied(); got != 3 {
 		t.Fatalf("precondition: applied want 3, got %d", got)
 	}
@@ -471,4 +458,6 @@ func TestCreateSnapshotPersistsAndCompacts(t *testing.T) {
 }
 
 // compile-time check: clearStateMachine is correctly typed
-var _ = func(eng storage.Engine) { _ = commitStaged(eng, func(b storage.Batch) error { return stageClearStateMachine(eng, b) }) }
+var _ = func(eng storage.Engine) {
+	_ = commitStaged(eng, func(b storage.Batch) error { return stageClearStateMachine(eng, b) })
+}

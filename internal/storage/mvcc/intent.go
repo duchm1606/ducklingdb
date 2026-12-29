@@ -1,6 +1,7 @@
 package mvcc
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -31,8 +32,6 @@ func MVCCResolveWriteIntent(
 	status TxnStatus,
 	commitTimestamp hlc.Timestamp,
 ) error {
-	mvccMu.Lock()
-	defer mvccMu.Unlock()
 	// Step 1: Read and validate metadata.
 	metaKey := EncodeMeta(key)
 	metaVal, err := engine.Get(metaKey)
@@ -49,11 +48,11 @@ func MVCCResolveWriteIntent(
 	}
 
 	// The intent must belong to this transaction.
-	if !meta.HasIntent() || *meta.Txn != txnID {
+	if !meta.HasIntent() || meta.Txn.ID != txnID {
 		return nil // not our intent → nothing to do
 	}
 
-	intentTimestamp := meta.TxnTimestamp
+	intentTimestamp := meta.Timestamp
 
 	switch status {
 	case TxnCommitted:
@@ -97,7 +96,6 @@ func resolveCommit(
 
 	// Clear the intent from metadata, update timestamp to commit timestamp.
 	meta.Txn = nil
-	meta.TxnTimestamp = hlc.Timestamp{}
 	meta.Timestamp = commitTimestamp
 
 	metaData, err := meta.Encode()
@@ -176,7 +174,7 @@ func findPreviousVersion(
 
 	// Decode and verify it's still the same raw key.
 	found, versioned, err := Decode(iter.Key())
-	if err != nil || !versioned || !bytesEqual(found.Key, key) {
+	if err != nil || !versioned || !bytes.Equal(found.Key, key) {
 		return hlc.Timestamp{}, false, false, err
 	}
 
@@ -191,7 +189,7 @@ func findPreviousVersion(
 // Use case: a reader encounters an intent at ts_intent ≤ ts_read. Rather than
 // block waiting for the intent to resolve, the reader pushes the intent
 // above ts_read. After the push, MVCCGet's intent-visibility check
-// (intent.TxnTimestamp ≤ readTimestamp) is false, so the intent is treated
+// (intent timestamp ≤ readTimestamp) is false, so the intent is treated
 // as "in the future" for this reader and the prior committed version is
 // returned. The writer still owns the intent and will commit at the pushed
 // timestamp on successful commit.
@@ -205,8 +203,6 @@ func findPreviousVersion(
 //   - Otherwise, the existing intent entry is rewritten at newTimestamp and
 //     metadata is updated. The old entry is deleted.
 func MVCCPushIntent(engine storage.Engine, key []byte, txnID TxnID, newTimestamp hlc.Timestamp) error {
-	mvccMu.Lock()
-	defer mvccMu.Unlock()
 	metaKey := EncodeMeta(key)
 	metaVal, err := engine.Get(metaKey)
 	if errors.Is(err, storage.ErrKeyNotFound) {
@@ -222,16 +218,16 @@ func MVCCPushIntent(engine storage.Engine, key []byte, txnID TxnID, newTimestamp
 
 	// Nothing to push if no intent, or the intent is owned by someone else,
 	// or the push would not advance the timestamp.
-	if !meta.HasIntent() || *meta.Txn != txnID {
+	if !meta.HasIntent() || meta.Txn.ID != txnID {
 		return nil
 	}
-	if newTimestamp.LessEq(meta.TxnTimestamp) {
+	if newTimestamp.LessEq(meta.Timestamp) {
 		return nil
 	}
 
 	// Read the existing intent entry's raw bytes (including the MVCC value
 	// tag so we preserve live-vs-tombstone distinction).
-	oldEncKey := Encode(MVCCKey{Key: key, Timestamp: meta.TxnTimestamp})
+	oldEncKey := Encode(MVCCKey{Key: key, Timestamp: meta.Timestamp})
 	raw, err := engine.Get(oldEncKey)
 	if err != nil {
 		return fmt.Errorf("push intent: read intent entry: %w", err)
@@ -253,7 +249,6 @@ func MVCCPushIntent(engine storage.Engine, key []byte, txnID TxnID, newTimestamp
 
 	// Update metadata to point at the new timestamp.
 	meta.Timestamp = newTimestamp
-	meta.TxnTimestamp = newTimestamp
 	newMeta, err := meta.Encode()
 	if err != nil {
 		return fmt.Errorf("push intent: encode metadata: %w", err)

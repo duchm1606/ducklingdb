@@ -1,6 +1,7 @@
 package mvcc
 
 import (
+	"bytes"
 	"github.com/duchm1606/ducklingdb/internal/storage"
 	"github.com/duchm1606/ducklingdb/internal/util/hlc"
 )
@@ -47,11 +48,7 @@ func MVCCGarbageCollect(engine storage.Engine, gcThreshold hlc.Timestamp) error 
 		}
 
 		// Advance to the next raw key's metadata.
-		nextPrefix := nextKeyPrefix(rawKey)
-		if nextPrefix == nil {
-			break
-		}
-		if !iter.Seek(EncodeMeta(nextPrefix)) {
+		if !iter.Seek(EncodeMeta(append(rawKey, 0))) {
 			break
 		}
 	}
@@ -130,14 +127,14 @@ func collectVersions(engine storage.Engine, key []byte) ([]versionInfo, error) {
 		if !iter.Next() {
 			return nil, nil
 		}
-	} else if !bytesEqual(mk.Key, key) {
+	} else if !bytes.Equal(mk.Key, key) {
 		return nil, nil // different raw key
 	}
 
 	var versions []versionInfo
 	for iter.Valid() {
 		mk, versioned, err := Decode(iter.Key())
-		if err != nil || !versioned || !bytesEqual(mk.Key, key) {
+		if err != nil || !versioned || !bytes.Equal(mk.Key, key) {
 			break // past this key's versions
 		}
 

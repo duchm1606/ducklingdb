@@ -21,13 +21,14 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// Header carries per-batch metadata: the operation timestamp and an
-// optional transaction context. Every request in the batch inherits
-// these values unless it overrides them (not implemented yet).
+// Header applies to every request in a batch.
 type Header struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Timestamp     *Timestamp             `protobuf:"bytes,1,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
-	Txn           *TxnMeta               `protobuf:"bytes,2,opt,name=txn,proto3" json:"txn,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// When a batch without a transaction executes. The leader picks the current
+	// time if unset, and moves a write past anything it conflicts with; the
+	// response says where it ended up.
+	Timestamp     *Timestamp `protobuf:"bytes,1,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	Txn           *TxnMeta   `protobuf:"bytes,2,opt,name=txn,proto3" json:"txn,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -436,6 +437,593 @@ func (x *ScanResponse) GetRows() []*KeyValue {
 	return nil
 }
 
+// RefreshRequest checks that nothing in [start_key, end_key) has changed between
+// from and the transaction's read timestamp, which its coordinator has moved
+// forward. If something has, the transaction must retry.
+type RefreshRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	StartKey      []byte                 `protobuf:"bytes,1,opt,name=start_key,json=startKey,proto3" json:"start_key,omitempty"`
+	EndKey        []byte                 `protobuf:"bytes,2,opt,name=end_key,json=endKey,proto3" json:"end_key,omitempty"`
+	From          *Timestamp             `protobuf:"bytes,3,opt,name=from,proto3" json:"from,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RefreshRequest) Reset() {
+	*x = RefreshRequest{}
+	mi := &file_internal_proto_api_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RefreshRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RefreshRequest) ProtoMessage() {}
+
+func (x *RefreshRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_api_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RefreshRequest.ProtoReflect.Descriptor instead.
+func (*RefreshRequest) Descriptor() ([]byte, []int) {
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *RefreshRequest) GetStartKey() []byte {
+	if x != nil {
+		return x.StartKey
+	}
+	return nil
+}
+
+func (x *RefreshRequest) GetEndKey() []byte {
+	if x != nil {
+		return x.EndKey
+	}
+	return nil
+}
+
+func (x *RefreshRequest) GetFrom() *Timestamp {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+type RefreshResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RefreshResponse) Reset() {
+	*x = RefreshResponse{}
+	mi := &file_internal_proto_api_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RefreshResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RefreshResponse) ProtoMessage() {}
+
+func (x *RefreshResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_api_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RefreshResponse.ProtoReflect.Descriptor instead.
+func (*RefreshResponse) Descriptor() ([]byte, []int) {
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{10}
+}
+
+// HeartbeatTxnRequest keeps the header's transaction from being taken for dead,
+// and learns whether someone else has aborted it.
+type HeartbeatTxnRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HeartbeatTxnRequest) Reset() {
+	*x = HeartbeatTxnRequest{}
+	mi := &file_internal_proto_api_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HeartbeatTxnRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HeartbeatTxnRequest) ProtoMessage() {}
+
+func (x *HeartbeatTxnRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_api_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HeartbeatTxnRequest.ProtoReflect.Descriptor instead.
+func (*HeartbeatTxnRequest) Descriptor() ([]byte, []int) {
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{11}
+}
+
+type HeartbeatTxnResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Status        TxnStatus              `protobuf:"varint,1,opt,name=status,proto3,enum=ducklingdb.proto.TxnStatus" json:"status,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HeartbeatTxnResponse) Reset() {
+	*x = HeartbeatTxnResponse{}
+	mi := &file_internal_proto_api_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HeartbeatTxnResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HeartbeatTxnResponse) ProtoMessage() {}
+
+func (x *HeartbeatTxnResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_api_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HeartbeatTxnResponse.ProtoReflect.Descriptor instead.
+func (*HeartbeatTxnResponse) Descriptor() ([]byte, []int) {
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *HeartbeatTxnResponse) GetStatus() TxnStatus {
+	if x != nil {
+		return x.Status
+	}
+	return TxnStatus_PENDING
+}
+
+// EndTxnRequest commits or aborts the header's transaction and, at the same
+// instant, resolves the intents it may have on keys. Repeating it is safe.
+type EndTxnRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Commit        bool                   `protobuf:"varint,1,opt,name=commit,proto3" json:"commit,omitempty"`
+	Keys          [][]byte               `protobuf:"bytes,2,rep,name=keys,proto3" json:"keys,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EndTxnRequest) Reset() {
+	*x = EndTxnRequest{}
+	mi := &file_internal_proto_api_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EndTxnRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EndTxnRequest) ProtoMessage() {}
+
+func (x *EndTxnRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_api_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EndTxnRequest.ProtoReflect.Descriptor instead.
+func (*EndTxnRequest) Descriptor() ([]byte, []int) {
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *EndTxnRequest) GetCommit() bool {
+	if x != nil {
+		return x.Commit
+	}
+	return false
+}
+
+func (x *EndTxnRequest) GetKeys() [][]byte {
+	if x != nil {
+		return x.Keys
+	}
+	return nil
+}
+
+type EndTxnResponse struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	CommitTimestamp *Timestamp             `protobuf:"bytes,1,opt,name=commit_timestamp,json=commitTimestamp,proto3" json:"commit_timestamp,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *EndTxnResponse) Reset() {
+	*x = EndTxnResponse{}
+	mi := &file_internal_proto_api_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EndTxnResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EndTxnResponse) ProtoMessage() {}
+
+func (x *EndTxnResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_api_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EndTxnResponse.ProtoReflect.Descriptor instead.
+func (*EndTxnResponse) Descriptor() ([]byte, []int) {
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *EndTxnResponse) GetCommitTimestamp() *Timestamp {
+	if x != nil {
+		return x.CommitTimestamp
+	}
+	return nil
+}
+
+// PushTxnRequest gets a transaction whose intent is in the way to give way. One
+// that is finished, or whose coordinator is gone, always does.
+type PushTxnRequest struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Intent *Intent                `protobuf:"bytes,1,opt,name=intent,proto3" json:"intent,omitempty"`
+	// A reader asks the other to commit above this timestamp. That is always
+	// granted. Unset for a writer, which needs the other to abort.
+	Above *Timestamp `protobuf:"bytes,2,opt,name=above,proto3" json:"above,omitempty"`
+	// The writer asking: it wins if it outranks the other transaction.
+	PusherId       []byte `protobuf:"bytes,3,opt,name=pusher_id,json=pusherId,proto3" json:"pusher_id,omitempty"`
+	PusherPriority int32  `protobuf:"varint,4,opt,name=pusher_priority,json=pusherPriority,proto3" json:"pusher_priority,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *PushTxnRequest) Reset() {
+	*x = PushTxnRequest{}
+	mi := &file_internal_proto_api_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PushTxnRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PushTxnRequest) ProtoMessage() {}
+
+func (x *PushTxnRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_api_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PushTxnRequest.ProtoReflect.Descriptor instead.
+func (*PushTxnRequest) Descriptor() ([]byte, []int) {
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *PushTxnRequest) GetIntent() *Intent {
+	if x != nil {
+		return x.Intent
+	}
+	return nil
+}
+
+func (x *PushTxnRequest) GetAbove() *Timestamp {
+	if x != nil {
+		return x.Above
+	}
+	return nil
+}
+
+func (x *PushTxnRequest) GetPusherId() []byte {
+	if x != nil {
+		return x.PusherId
+	}
+	return nil
+}
+
+func (x *PushTxnRequest) GetPusherPriority() int32 {
+	if x != nil {
+		return x.PusherPriority
+	}
+	return 0
+}
+
+// PushTxnResponse says how to resolve the transaction's intents.
+type PushTxnResponse struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Status         TxnStatus              `protobuf:"varint,1,opt,name=status,proto3,enum=ducklingdb.proto.TxnStatus" json:"status,omitempty"`
+	WriteTimestamp *Timestamp             `protobuf:"bytes,2,opt,name=write_timestamp,json=writeTimestamp,proto3" json:"write_timestamp,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *PushTxnResponse) Reset() {
+	*x = PushTxnResponse{}
+	mi := &file_internal_proto_api_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PushTxnResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PushTxnResponse) ProtoMessage() {}
+
+func (x *PushTxnResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_api_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PushTxnResponse.ProtoReflect.Descriptor instead.
+func (*PushTxnResponse) Descriptor() ([]byte, []int) {
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *PushTxnResponse) GetStatus() TxnStatus {
+	if x != nil {
+		return x.Status
+	}
+	return TxnStatus_PENDING
+}
+
+func (x *PushTxnResponse) GetWriteTimestamp() *Timestamp {
+	if x != nil {
+		return x.WriteTimestamp
+	}
+	return nil
+}
+
+// ResolveIntentRequest carries out a transaction's outcome on one of its intents:
+// COMMITTED turns it into a regular version at the given timestamp, ABORTED
+// removes it, and PENDING moves it up to the timestamp. Does nothing if the
+// intent is no longer there.
+type ResolveIntentRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Key           []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	TxnId         []byte                 `protobuf:"bytes,2,opt,name=txn_id,json=txnId,proto3" json:"txn_id,omitempty"`
+	Status        TxnStatus              `protobuf:"varint,3,opt,name=status,proto3,enum=ducklingdb.proto.TxnStatus" json:"status,omitempty"`
+	Timestamp     *Timestamp             `protobuf:"bytes,4,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResolveIntentRequest) Reset() {
+	*x = ResolveIntentRequest{}
+	mi := &file_internal_proto_api_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResolveIntentRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResolveIntentRequest) ProtoMessage() {}
+
+func (x *ResolveIntentRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_api_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResolveIntentRequest.ProtoReflect.Descriptor instead.
+func (*ResolveIntentRequest) Descriptor() ([]byte, []int) {
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *ResolveIntentRequest) GetKey() []byte {
+	if x != nil {
+		return x.Key
+	}
+	return nil
+}
+
+func (x *ResolveIntentRequest) GetTxnId() []byte {
+	if x != nil {
+		return x.TxnId
+	}
+	return nil
+}
+
+func (x *ResolveIntentRequest) GetStatus() TxnStatus {
+	if x != nil {
+		return x.Status
+	}
+	return TxnStatus_PENDING
+}
+
+func (x *ResolveIntentRequest) GetTimestamp() *Timestamp {
+	if x != nil {
+		return x.Timestamp
+	}
+	return nil
+}
+
+type ResolveIntentResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResolveIntentResponse) Reset() {
+	*x = ResolveIntentResponse{}
+	mi := &file_internal_proto_api_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResolveIntentResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResolveIntentResponse) ProtoMessage() {}
+
+func (x *ResolveIntentResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_api_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResolveIntentResponse.ProtoReflect.Descriptor instead.
+func (*ResolveIntentResponse) Descriptor() ([]byte, []int) {
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{18}
+}
+
+// RemoveTxnRequest deletes the record of the header's transaction. Only its
+// coordinator may ask, once all intents are resolved.
+type RemoveTxnRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RemoveTxnRequest) Reset() {
+	*x = RemoveTxnRequest{}
+	mi := &file_internal_proto_api_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RemoveTxnRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RemoveTxnRequest) ProtoMessage() {}
+
+func (x *RemoveTxnRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_api_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RemoveTxnRequest.ProtoReflect.Descriptor instead.
+func (*RemoveTxnRequest) Descriptor() ([]byte, []int) {
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{19}
+}
+
+type RemoveTxnResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RemoveTxnResponse) Reset() {
+	*x = RemoveTxnResponse{}
+	mi := &file_internal_proto_api_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RemoveTxnResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RemoveTxnResponse) ProtoMessage() {}
+
+func (x *RemoveTxnResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_api_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RemoveTxnResponse.ProtoReflect.Descriptor instead.
+func (*RemoveTxnResponse) Descriptor() ([]byte, []int) {
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{20}
+}
+
 // RequestUnion wraps one KV operation. The oneof ensures exactly one
 // request type is set per slot in a BatchRequest.
 type RequestUnion struct {
@@ -446,6 +1034,12 @@ type RequestUnion struct {
 	//	*RequestUnion_Put
 	//	*RequestUnion_Delete
 	//	*RequestUnion_Scan
+	//	*RequestUnion_Refresh
+	//	*RequestUnion_HeartbeatTxn
+	//	*RequestUnion_EndTxn
+	//	*RequestUnion_PushTxn
+	//	*RequestUnion_ResolveIntent
+	//	*RequestUnion_RemoveTxn
 	Value         isRequestUnion_Value `protobuf_oneof:"value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -453,7 +1047,7 @@ type RequestUnion struct {
 
 func (x *RequestUnion) Reset() {
 	*x = RequestUnion{}
-	mi := &file_internal_proto_api_proto_msgTypes[9]
+	mi := &file_internal_proto_api_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -465,7 +1059,7 @@ func (x *RequestUnion) String() string {
 func (*RequestUnion) ProtoMessage() {}
 
 func (x *RequestUnion) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_api_proto_msgTypes[9]
+	mi := &file_internal_proto_api_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -478,7 +1072,7 @@ func (x *RequestUnion) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RequestUnion.ProtoReflect.Descriptor instead.
 func (*RequestUnion) Descriptor() ([]byte, []int) {
-	return file_internal_proto_api_proto_rawDescGZIP(), []int{9}
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *RequestUnion) GetValue() isRequestUnion_Value {
@@ -524,6 +1118,60 @@ func (x *RequestUnion) GetScan() *ScanRequest {
 	return nil
 }
 
+func (x *RequestUnion) GetRefresh() *RefreshRequest {
+	if x != nil {
+		if x, ok := x.Value.(*RequestUnion_Refresh); ok {
+			return x.Refresh
+		}
+	}
+	return nil
+}
+
+func (x *RequestUnion) GetHeartbeatTxn() *HeartbeatTxnRequest {
+	if x != nil {
+		if x, ok := x.Value.(*RequestUnion_HeartbeatTxn); ok {
+			return x.HeartbeatTxn
+		}
+	}
+	return nil
+}
+
+func (x *RequestUnion) GetEndTxn() *EndTxnRequest {
+	if x != nil {
+		if x, ok := x.Value.(*RequestUnion_EndTxn); ok {
+			return x.EndTxn
+		}
+	}
+	return nil
+}
+
+func (x *RequestUnion) GetPushTxn() *PushTxnRequest {
+	if x != nil {
+		if x, ok := x.Value.(*RequestUnion_PushTxn); ok {
+			return x.PushTxn
+		}
+	}
+	return nil
+}
+
+func (x *RequestUnion) GetResolveIntent() *ResolveIntentRequest {
+	if x != nil {
+		if x, ok := x.Value.(*RequestUnion_ResolveIntent); ok {
+			return x.ResolveIntent
+		}
+	}
+	return nil
+}
+
+func (x *RequestUnion) GetRemoveTxn() *RemoveTxnRequest {
+	if x != nil {
+		if x, ok := x.Value.(*RequestUnion_RemoveTxn); ok {
+			return x.RemoveTxn
+		}
+	}
+	return nil
+}
+
 type isRequestUnion_Value interface {
 	isRequestUnion_Value()
 }
@@ -544,6 +1192,30 @@ type RequestUnion_Scan struct {
 	Scan *ScanRequest `protobuf:"bytes,4,opt,name=scan,proto3,oneof"`
 }
 
+type RequestUnion_Refresh struct {
+	Refresh *RefreshRequest `protobuf:"bytes,5,opt,name=refresh,proto3,oneof"`
+}
+
+type RequestUnion_HeartbeatTxn struct {
+	HeartbeatTxn *HeartbeatTxnRequest `protobuf:"bytes,6,opt,name=heartbeat_txn,json=heartbeatTxn,proto3,oneof"`
+}
+
+type RequestUnion_EndTxn struct {
+	EndTxn *EndTxnRequest `protobuf:"bytes,7,opt,name=end_txn,json=endTxn,proto3,oneof"`
+}
+
+type RequestUnion_PushTxn struct {
+	PushTxn *PushTxnRequest `protobuf:"bytes,8,opt,name=push_txn,json=pushTxn,proto3,oneof"`
+}
+
+type RequestUnion_ResolveIntent struct {
+	ResolveIntent *ResolveIntentRequest `protobuf:"bytes,9,opt,name=resolve_intent,json=resolveIntent,proto3,oneof"`
+}
+
+type RequestUnion_RemoveTxn struct {
+	RemoveTxn *RemoveTxnRequest `protobuf:"bytes,10,opt,name=remove_txn,json=removeTxn,proto3,oneof"`
+}
+
 func (*RequestUnion_Get) isRequestUnion_Value() {}
 
 func (*RequestUnion_Put) isRequestUnion_Value() {}
@@ -551,6 +1223,18 @@ func (*RequestUnion_Put) isRequestUnion_Value() {}
 func (*RequestUnion_Delete) isRequestUnion_Value() {}
 
 func (*RequestUnion_Scan) isRequestUnion_Value() {}
+
+func (*RequestUnion_Refresh) isRequestUnion_Value() {}
+
+func (*RequestUnion_HeartbeatTxn) isRequestUnion_Value() {}
+
+func (*RequestUnion_EndTxn) isRequestUnion_Value() {}
+
+func (*RequestUnion_PushTxn) isRequestUnion_Value() {}
+
+func (*RequestUnion_ResolveIntent) isRequestUnion_Value() {}
+
+func (*RequestUnion_RemoveTxn) isRequestUnion_Value() {}
 
 // ResponseUnion wraps one KV response, matching the request at the
 // same index in the BatchRequest.
@@ -562,6 +1246,12 @@ type ResponseUnion struct {
 	//	*ResponseUnion_Put
 	//	*ResponseUnion_Delete
 	//	*ResponseUnion_Scan
+	//	*ResponseUnion_Refresh
+	//	*ResponseUnion_HeartbeatTxn
+	//	*ResponseUnion_EndTxn
+	//	*ResponseUnion_PushTxn
+	//	*ResponseUnion_ResolveIntent
+	//	*ResponseUnion_RemoveTxn
 	Value         isResponseUnion_Value `protobuf_oneof:"value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -569,7 +1259,7 @@ type ResponseUnion struct {
 
 func (x *ResponseUnion) Reset() {
 	*x = ResponseUnion{}
-	mi := &file_internal_proto_api_proto_msgTypes[10]
+	mi := &file_internal_proto_api_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -581,7 +1271,7 @@ func (x *ResponseUnion) String() string {
 func (*ResponseUnion) ProtoMessage() {}
 
 func (x *ResponseUnion) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_api_proto_msgTypes[10]
+	mi := &file_internal_proto_api_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -594,7 +1284,7 @@ func (x *ResponseUnion) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResponseUnion.ProtoReflect.Descriptor instead.
 func (*ResponseUnion) Descriptor() ([]byte, []int) {
-	return file_internal_proto_api_proto_rawDescGZIP(), []int{10}
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *ResponseUnion) GetValue() isResponseUnion_Value {
@@ -640,6 +1330,60 @@ func (x *ResponseUnion) GetScan() *ScanResponse {
 	return nil
 }
 
+func (x *ResponseUnion) GetRefresh() *RefreshResponse {
+	if x != nil {
+		if x, ok := x.Value.(*ResponseUnion_Refresh); ok {
+			return x.Refresh
+		}
+	}
+	return nil
+}
+
+func (x *ResponseUnion) GetHeartbeatTxn() *HeartbeatTxnResponse {
+	if x != nil {
+		if x, ok := x.Value.(*ResponseUnion_HeartbeatTxn); ok {
+			return x.HeartbeatTxn
+		}
+	}
+	return nil
+}
+
+func (x *ResponseUnion) GetEndTxn() *EndTxnResponse {
+	if x != nil {
+		if x, ok := x.Value.(*ResponseUnion_EndTxn); ok {
+			return x.EndTxn
+		}
+	}
+	return nil
+}
+
+func (x *ResponseUnion) GetPushTxn() *PushTxnResponse {
+	if x != nil {
+		if x, ok := x.Value.(*ResponseUnion_PushTxn); ok {
+			return x.PushTxn
+		}
+	}
+	return nil
+}
+
+func (x *ResponseUnion) GetResolveIntent() *ResolveIntentResponse {
+	if x != nil {
+		if x, ok := x.Value.(*ResponseUnion_ResolveIntent); ok {
+			return x.ResolveIntent
+		}
+	}
+	return nil
+}
+
+func (x *ResponseUnion) GetRemoveTxn() *RemoveTxnResponse {
+	if x != nil {
+		if x, ok := x.Value.(*ResponseUnion_RemoveTxn); ok {
+			return x.RemoveTxn
+		}
+	}
+	return nil
+}
+
 type isResponseUnion_Value interface {
 	isResponseUnion_Value()
 }
@@ -660,6 +1404,30 @@ type ResponseUnion_Scan struct {
 	Scan *ScanResponse `protobuf:"bytes,4,opt,name=scan,proto3,oneof"`
 }
 
+type ResponseUnion_Refresh struct {
+	Refresh *RefreshResponse `protobuf:"bytes,5,opt,name=refresh,proto3,oneof"`
+}
+
+type ResponseUnion_HeartbeatTxn struct {
+	HeartbeatTxn *HeartbeatTxnResponse `protobuf:"bytes,6,opt,name=heartbeat_txn,json=heartbeatTxn,proto3,oneof"`
+}
+
+type ResponseUnion_EndTxn struct {
+	EndTxn *EndTxnResponse `protobuf:"bytes,7,opt,name=end_txn,json=endTxn,proto3,oneof"`
+}
+
+type ResponseUnion_PushTxn struct {
+	PushTxn *PushTxnResponse `protobuf:"bytes,8,opt,name=push_txn,json=pushTxn,proto3,oneof"`
+}
+
+type ResponseUnion_ResolveIntent struct {
+	ResolveIntent *ResolveIntentResponse `protobuf:"bytes,9,opt,name=resolve_intent,json=resolveIntent,proto3,oneof"`
+}
+
+type ResponseUnion_RemoveTxn struct {
+	RemoveTxn *RemoveTxnResponse `protobuf:"bytes,10,opt,name=remove_txn,json=removeTxn,proto3,oneof"`
+}
+
 func (*ResponseUnion_Get) isResponseUnion_Value() {}
 
 func (*ResponseUnion_Put) isResponseUnion_Value() {}
@@ -668,9 +1436,20 @@ func (*ResponseUnion_Delete) isResponseUnion_Value() {}
 
 func (*ResponseUnion_Scan) isResponseUnion_Value() {}
 
-// BatchRequest bundles multiple KV operations into a single RPC call.
-// The server executes each request sequentially and returns responses
-// in the same order.
+func (*ResponseUnion_Refresh) isResponseUnion_Value() {}
+
+func (*ResponseUnion_HeartbeatTxn) isResponseUnion_Value() {}
+
+func (*ResponseUnion_EndTxn) isResponseUnion_Value() {}
+
+func (*ResponseUnion_PushTxn) isResponseUnion_Value() {}
+
+func (*ResponseUnion_ResolveIntent) isResponseUnion_Value() {}
+
+func (*ResponseUnion_RemoveTxn) isResponseUnion_Value() {}
+
+// BatchRequest bundles KV operations. They execute in order, each seeing the
+// effects of the previous ones, and either all of them take effect or none.
 type BatchRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Header        *Header                `protobuf:"bytes,1,opt,name=header,proto3" json:"header,omitempty"`
@@ -681,7 +1460,7 @@ type BatchRequest struct {
 
 func (x *BatchRequest) Reset() {
 	*x = BatchRequest{}
-	mi := &file_internal_proto_api_proto_msgTypes[11]
+	mi := &file_internal_proto_api_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -693,7 +1472,7 @@ func (x *BatchRequest) String() string {
 func (*BatchRequest) ProtoMessage() {}
 
 func (x *BatchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_api_proto_msgTypes[11]
+	mi := &file_internal_proto_api_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -706,7 +1485,7 @@ func (x *BatchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BatchRequest.ProtoReflect.Descriptor instead.
 func (*BatchRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_api_proto_rawDescGZIP(), []int{11}
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *BatchRequest) GetHeader() *Header {
@@ -723,23 +1502,30 @@ func (x *BatchRequest) GetRequests() []*RequestUnion {
 	return nil
 }
 
-// BatchResponse contains one response per request, in order. If any
-// request fails, the error field is set and remaining responses may
-// be absent.
+// BatchResponse contains one response per request, in order, unless error or
+// not_leader is set.
 type BatchResponse struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	Responses []*ResponseUnion       `protobuf:"bytes,1,rep,name=responses,proto3" json:"responses,omitempty"`
 	Error     *Error                 `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
 	// Set (with responses empty) when this node is not the leader. The client
 	// should redirect to leader_address. Same shape is returned by ExecSQL.
-	NotLeader     *NotLeaderError `protobuf:"bytes,3,opt,name=not_leader,json=notLeader,proto3" json:"not_leader,omitempty"`
+	NotLeader *NotLeaderError `protobuf:"bytes,3,opt,name=not_leader,json=notLeader,proto3" json:"not_leader,omitempty"`
+	// Where the writes were placed, which may be above what was asked for.
+	WriteTimestamp *Timestamp `protobuf:"bytes,4,opt,name=write_timestamp,json=writeTimestamp,proto3" json:"write_timestamp,omitempty"`
+	// The clock reading to remember in TxnMeta.observed, and whose it is.
+	NodeId   int32      `protobuf:"varint,5,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Observed *Timestamp `protobuf:"bytes,6,opt,name=observed,proto3" json:"observed,omitempty"`
+	// The leader's clock when it answered. Passing it on keeps a client that talks
+	// to several nodes from seeing time run backwards.
+	Now           *Timestamp `protobuf:"bytes,7,opt,name=now,proto3" json:"now,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *BatchResponse) Reset() {
 	*x = BatchResponse{}
-	mi := &file_internal_proto_api_proto_msgTypes[12]
+	mi := &file_internal_proto_api_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -751,7 +1537,7 @@ func (x *BatchResponse) String() string {
 func (*BatchResponse) ProtoMessage() {}
 
 func (x *BatchResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_api_proto_msgTypes[12]
+	mi := &file_internal_proto_api_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -764,7 +1550,7 @@ func (x *BatchResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BatchResponse.ProtoReflect.Descriptor instead.
 func (*BatchResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_api_proto_rawDescGZIP(), []int{12}
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *BatchResponse) GetResponses() []*ResponseUnion {
@@ -788,6 +1574,89 @@ func (x *BatchResponse) GetNotLeader() *NotLeaderError {
 	return nil
 }
 
+func (x *BatchResponse) GetWriteTimestamp() *Timestamp {
+	if x != nil {
+		return x.WriteTimestamp
+	}
+	return nil
+}
+
+func (x *BatchResponse) GetNodeId() int32 {
+	if x != nil {
+		return x.NodeId
+	}
+	return 0
+}
+
+func (x *BatchResponse) GetObserved() *Timestamp {
+	if x != nil {
+		return x.Observed
+	}
+	return nil
+}
+
+func (x *BatchResponse) GetNow() *Timestamp {
+	if x != nil {
+		return x.Now
+	}
+	return nil
+}
+
+// Command is one entry of the Raft log.
+type Command struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The leader's clock when it proposed the command. Replicas judge by it, not by
+	// their own clocks, whether a transaction has expired.
+	Now           *Timestamp    `protobuf:"bytes,1,opt,name=now,proto3" json:"now,omitempty"`
+	Batch         *BatchRequest `protobuf:"bytes,2,opt,name=batch,proto3" json:"batch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Command) Reset() {
+	*x = Command{}
+	mi := &file_internal_proto_api_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Command) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Command) ProtoMessage() {}
+
+func (x *Command) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_api_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Command.ProtoReflect.Descriptor instead.
+func (*Command) Descriptor() ([]byte, []int) {
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *Command) GetNow() *Timestamp {
+	if x != nil {
+		return x.Now
+	}
+	return nil
+}
+
+func (x *Command) GetBatch() *BatchRequest {
+	if x != nil {
+		return x.Batch
+	}
+	return nil
+}
+
 // NotLeaderError tells a client that reached a non-leader where the leader is,
 // so it can redirect rather than guess. Under M4's leader-is-leaseholder
 // simplification the leader is the only replica that serves reads and writes.
@@ -801,7 +1670,7 @@ type NotLeaderError struct {
 
 func (x *NotLeaderError) Reset() {
 	*x = NotLeaderError{}
-	mi := &file_internal_proto_api_proto_msgTypes[13]
+	mi := &file_internal_proto_api_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -813,7 +1682,7 @@ func (x *NotLeaderError) String() string {
 func (*NotLeaderError) ProtoMessage() {}
 
 func (x *NotLeaderError) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_api_proto_msgTypes[13]
+	mi := &file_internal_proto_api_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -826,7 +1695,7 @@ func (x *NotLeaderError) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NotLeaderError.ProtoReflect.Descriptor instead.
 func (*NotLeaderError) Descriptor() ([]byte, []int) {
-	return file_internal_proto_api_proto_rawDescGZIP(), []int{13}
+	return file_internal_proto_api_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *NotLeaderError) GetLeaderNodeId() uint64 {
@@ -869,27 +1738,79 @@ const file_internal_proto_api_proto_rawDesc = "" +
 	"\aend_key\x18\x02 \x01(\fR\x06endKey\x12\x19\n" +
 	"\bmax_keys\x18\x03 \x01(\x03R\amaxKeys\">\n" +
 	"\fScanResponse\x12.\n" +
-	"\x04rows\x18\x01 \x03(\v2\x1a.ducklingdb.proto.KeyValueR\x04rows\"\xeb\x01\n" +
+	"\x04rows\x18\x01 \x03(\v2\x1a.ducklingdb.proto.KeyValueR\x04rows\"w\n" +
+	"\x0eRefreshRequest\x12\x1b\n" +
+	"\tstart_key\x18\x01 \x01(\fR\bstartKey\x12\x17\n" +
+	"\aend_key\x18\x02 \x01(\fR\x06endKey\x12/\n" +
+	"\x04from\x18\x03 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x04from\"\x11\n" +
+	"\x0fRefreshResponse\"\x15\n" +
+	"\x13HeartbeatTxnRequest\"K\n" +
+	"\x14HeartbeatTxnResponse\x123\n" +
+	"\x06status\x18\x01 \x01(\x0e2\x1b.ducklingdb.proto.TxnStatusR\x06status\";\n" +
+	"\rEndTxnRequest\x12\x16\n" +
+	"\x06commit\x18\x01 \x01(\bR\x06commit\x12\x12\n" +
+	"\x04keys\x18\x02 \x03(\fR\x04keys\"X\n" +
+	"\x0eEndTxnResponse\x12F\n" +
+	"\x10commit_timestamp\x18\x01 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x0fcommitTimestamp\"\xbb\x01\n" +
+	"\x0ePushTxnRequest\x120\n" +
+	"\x06intent\x18\x01 \x01(\v2\x18.ducklingdb.proto.IntentR\x06intent\x121\n" +
+	"\x05above\x18\x02 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x05above\x12\x1b\n" +
+	"\tpusher_id\x18\x03 \x01(\fR\bpusherId\x12'\n" +
+	"\x0fpusher_priority\x18\x04 \x01(\x05R\x0epusherPriority\"\x8c\x01\n" +
+	"\x0fPushTxnResponse\x123\n" +
+	"\x06status\x18\x01 \x01(\x0e2\x1b.ducklingdb.proto.TxnStatusR\x06status\x12D\n" +
+	"\x0fwrite_timestamp\x18\x02 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x0ewriteTimestamp\"\xaf\x01\n" +
+	"\x14ResolveIntentRequest\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\fR\x03key\x12\x15\n" +
+	"\x06txn_id\x18\x02 \x01(\fR\x05txnId\x123\n" +
+	"\x06status\x18\x03 \x01(\x0e2\x1b.ducklingdb.proto.TxnStatusR\x06status\x129\n" +
+	"\ttimestamp\x18\x04 \x01(\v2\x1b.ducklingdb.proto.TimestampR\ttimestamp\"\x17\n" +
+	"\x15ResolveIntentResponse\"\x12\n" +
+	"\x10RemoveTxnRequest\"\x13\n" +
+	"\x11RemoveTxnResponse\"\x88\x05\n" +
 	"\fRequestUnion\x120\n" +
 	"\x03get\x18\x01 \x01(\v2\x1c.ducklingdb.proto.GetRequestH\x00R\x03get\x120\n" +
 	"\x03put\x18\x02 \x01(\v2\x1c.ducklingdb.proto.PutRequestH\x00R\x03put\x129\n" +
 	"\x06delete\x18\x03 \x01(\v2\x1f.ducklingdb.proto.DeleteRequestH\x00R\x06delete\x123\n" +
-	"\x04scan\x18\x04 \x01(\v2\x1d.ducklingdb.proto.ScanRequestH\x00R\x04scanB\a\n" +
-	"\x05value\"\xf0\x01\n" +
+	"\x04scan\x18\x04 \x01(\v2\x1d.ducklingdb.proto.ScanRequestH\x00R\x04scan\x12<\n" +
+	"\arefresh\x18\x05 \x01(\v2 .ducklingdb.proto.RefreshRequestH\x00R\arefresh\x12L\n" +
+	"\rheartbeat_txn\x18\x06 \x01(\v2%.ducklingdb.proto.HeartbeatTxnRequestH\x00R\fheartbeatTxn\x12:\n" +
+	"\aend_txn\x18\a \x01(\v2\x1f.ducklingdb.proto.EndTxnRequestH\x00R\x06endTxn\x12=\n" +
+	"\bpush_txn\x18\b \x01(\v2 .ducklingdb.proto.PushTxnRequestH\x00R\apushTxn\x12O\n" +
+	"\x0eresolve_intent\x18\t \x01(\v2&.ducklingdb.proto.ResolveIntentRequestH\x00R\rresolveIntent\x12C\n" +
+	"\n" +
+	"remove_txn\x18\n" +
+	" \x01(\v2\".ducklingdb.proto.RemoveTxnRequestH\x00R\tremoveTxnB\a\n" +
+	"\x05value\"\x93\x05\n" +
 	"\rResponseUnion\x121\n" +
 	"\x03get\x18\x01 \x01(\v2\x1d.ducklingdb.proto.GetResponseH\x00R\x03get\x121\n" +
 	"\x03put\x18\x02 \x01(\v2\x1d.ducklingdb.proto.PutResponseH\x00R\x03put\x12:\n" +
 	"\x06delete\x18\x03 \x01(\v2 .ducklingdb.proto.DeleteResponseH\x00R\x06delete\x124\n" +
-	"\x04scan\x18\x04 \x01(\v2\x1e.ducklingdb.proto.ScanResponseH\x00R\x04scanB\a\n" +
+	"\x04scan\x18\x04 \x01(\v2\x1e.ducklingdb.proto.ScanResponseH\x00R\x04scan\x12=\n" +
+	"\arefresh\x18\x05 \x01(\v2!.ducklingdb.proto.RefreshResponseH\x00R\arefresh\x12M\n" +
+	"\rheartbeat_txn\x18\x06 \x01(\v2&.ducklingdb.proto.HeartbeatTxnResponseH\x00R\fheartbeatTxn\x12;\n" +
+	"\aend_txn\x18\a \x01(\v2 .ducklingdb.proto.EndTxnResponseH\x00R\x06endTxn\x12>\n" +
+	"\bpush_txn\x18\b \x01(\v2!.ducklingdb.proto.PushTxnResponseH\x00R\apushTxn\x12P\n" +
+	"\x0eresolve_intent\x18\t \x01(\v2'.ducklingdb.proto.ResolveIntentResponseH\x00R\rresolveIntent\x12D\n" +
+	"\n" +
+	"remove_txn\x18\n" +
+	" \x01(\v2#.ducklingdb.proto.RemoveTxnResponseH\x00R\tremoveTxnB\a\n" +
 	"\x05value\"|\n" +
 	"\fBatchRequest\x120\n" +
 	"\x06header\x18\x01 \x01(\v2\x18.ducklingdb.proto.HeaderR\x06header\x12:\n" +
-	"\brequests\x18\x02 \x03(\v2\x1e.ducklingdb.proto.RequestUnionR\brequests\"\xbe\x01\n" +
+	"\brequests\x18\x02 \x03(\v2\x1e.ducklingdb.proto.RequestUnionR\brequests\"\x85\x03\n" +
 	"\rBatchResponse\x12=\n" +
 	"\tresponses\x18\x01 \x03(\v2\x1f.ducklingdb.proto.ResponseUnionR\tresponses\x12-\n" +
 	"\x05error\x18\x02 \x01(\v2\x17.ducklingdb.proto.ErrorR\x05error\x12?\n" +
 	"\n" +
-	"not_leader\x18\x03 \x01(\v2 .ducklingdb.proto.NotLeaderErrorR\tnotLeader\"]\n" +
+	"not_leader\x18\x03 \x01(\v2 .ducklingdb.proto.NotLeaderErrorR\tnotLeader\x12D\n" +
+	"\x0fwrite_timestamp\x18\x04 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x0ewriteTimestamp\x12\x17\n" +
+	"\anode_id\x18\x05 \x01(\x05R\x06nodeId\x127\n" +
+	"\bobserved\x18\x06 \x01(\v2\x1b.ducklingdb.proto.TimestampR\bobserved\x12-\n" +
+	"\x03now\x18\a \x01(\v2\x1b.ducklingdb.proto.TimestampR\x03now\"n\n" +
+	"\aCommand\x12-\n" +
+	"\x03now\x18\x01 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x03now\x124\n" +
+	"\x05batch\x18\x02 \x01(\v2\x1e.ducklingdb.proto.BatchRequestR\x05batch\"]\n" +
 	"\x0eNotLeaderError\x12$\n" +
 	"\x0eleader_node_id\x18\x01 \x01(\x04R\fleaderNodeId\x12%\n" +
 	"\x0eleader_address\x18\x02 \x01(\tR\rleaderAddressB0Z.github.com/duchm1606/ducklingdb/internal/protob\x06proto3"
@@ -906,52 +1827,93 @@ func file_internal_proto_api_proto_rawDescGZIP() []byte {
 	return file_internal_proto_api_proto_rawDescData
 }
 
-var file_internal_proto_api_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_internal_proto_api_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
 var file_internal_proto_api_proto_goTypes = []any{
-	(*Header)(nil),         // 0: ducklingdb.proto.Header
-	(*GetRequest)(nil),     // 1: ducklingdb.proto.GetRequest
-	(*GetResponse)(nil),    // 2: ducklingdb.proto.GetResponse
-	(*PutRequest)(nil),     // 3: ducklingdb.proto.PutRequest
-	(*PutResponse)(nil),    // 4: ducklingdb.proto.PutResponse
-	(*DeleteRequest)(nil),  // 5: ducklingdb.proto.DeleteRequest
-	(*DeleteResponse)(nil), // 6: ducklingdb.proto.DeleteResponse
-	(*ScanRequest)(nil),    // 7: ducklingdb.proto.ScanRequest
-	(*ScanResponse)(nil),   // 8: ducklingdb.proto.ScanResponse
-	(*RequestUnion)(nil),   // 9: ducklingdb.proto.RequestUnion
-	(*ResponseUnion)(nil),  // 10: ducklingdb.proto.ResponseUnion
-	(*BatchRequest)(nil),   // 11: ducklingdb.proto.BatchRequest
-	(*BatchResponse)(nil),  // 12: ducklingdb.proto.BatchResponse
-	(*NotLeaderError)(nil), // 13: ducklingdb.proto.NotLeaderError
-	(*Timestamp)(nil),      // 14: ducklingdb.proto.Timestamp
-	(*TxnMeta)(nil),        // 15: ducklingdb.proto.TxnMeta
-	(*Value)(nil),          // 16: ducklingdb.proto.Value
-	(*KeyValue)(nil),       // 17: ducklingdb.proto.KeyValue
-	(*Error)(nil),          // 18: ducklingdb.proto.Error
+	(*Header)(nil),                // 0: ducklingdb.proto.Header
+	(*GetRequest)(nil),            // 1: ducklingdb.proto.GetRequest
+	(*GetResponse)(nil),           // 2: ducklingdb.proto.GetResponse
+	(*PutRequest)(nil),            // 3: ducklingdb.proto.PutRequest
+	(*PutResponse)(nil),           // 4: ducklingdb.proto.PutResponse
+	(*DeleteRequest)(nil),         // 5: ducklingdb.proto.DeleteRequest
+	(*DeleteResponse)(nil),        // 6: ducklingdb.proto.DeleteResponse
+	(*ScanRequest)(nil),           // 7: ducklingdb.proto.ScanRequest
+	(*ScanResponse)(nil),          // 8: ducklingdb.proto.ScanResponse
+	(*RefreshRequest)(nil),        // 9: ducklingdb.proto.RefreshRequest
+	(*RefreshResponse)(nil),       // 10: ducklingdb.proto.RefreshResponse
+	(*HeartbeatTxnRequest)(nil),   // 11: ducklingdb.proto.HeartbeatTxnRequest
+	(*HeartbeatTxnResponse)(nil),  // 12: ducklingdb.proto.HeartbeatTxnResponse
+	(*EndTxnRequest)(nil),         // 13: ducklingdb.proto.EndTxnRequest
+	(*EndTxnResponse)(nil),        // 14: ducklingdb.proto.EndTxnResponse
+	(*PushTxnRequest)(nil),        // 15: ducklingdb.proto.PushTxnRequest
+	(*PushTxnResponse)(nil),       // 16: ducklingdb.proto.PushTxnResponse
+	(*ResolveIntentRequest)(nil),  // 17: ducklingdb.proto.ResolveIntentRequest
+	(*ResolveIntentResponse)(nil), // 18: ducklingdb.proto.ResolveIntentResponse
+	(*RemoveTxnRequest)(nil),      // 19: ducklingdb.proto.RemoveTxnRequest
+	(*RemoveTxnResponse)(nil),     // 20: ducklingdb.proto.RemoveTxnResponse
+	(*RequestUnion)(nil),          // 21: ducklingdb.proto.RequestUnion
+	(*ResponseUnion)(nil),         // 22: ducklingdb.proto.ResponseUnion
+	(*BatchRequest)(nil),          // 23: ducklingdb.proto.BatchRequest
+	(*BatchResponse)(nil),         // 24: ducklingdb.proto.BatchResponse
+	(*Command)(nil),               // 25: ducklingdb.proto.Command
+	(*NotLeaderError)(nil),        // 26: ducklingdb.proto.NotLeaderError
+	(*Timestamp)(nil),             // 27: ducklingdb.proto.Timestamp
+	(*TxnMeta)(nil),               // 28: ducklingdb.proto.TxnMeta
+	(*Value)(nil),                 // 29: ducklingdb.proto.Value
+	(*KeyValue)(nil),              // 30: ducklingdb.proto.KeyValue
+	(TxnStatus)(0),                // 31: ducklingdb.proto.TxnStatus
+	(*Intent)(nil),                // 32: ducklingdb.proto.Intent
+	(*Error)(nil),                 // 33: ducklingdb.proto.Error
 }
 var file_internal_proto_api_proto_depIdxs = []int32{
-	14, // 0: ducklingdb.proto.Header.timestamp:type_name -> ducklingdb.proto.Timestamp
-	15, // 1: ducklingdb.proto.Header.txn:type_name -> ducklingdb.proto.TxnMeta
-	16, // 2: ducklingdb.proto.GetResponse.value:type_name -> ducklingdb.proto.Value
-	16, // 3: ducklingdb.proto.PutRequest.value:type_name -> ducklingdb.proto.Value
-	17, // 4: ducklingdb.proto.ScanResponse.rows:type_name -> ducklingdb.proto.KeyValue
-	1,  // 5: ducklingdb.proto.RequestUnion.get:type_name -> ducklingdb.proto.GetRequest
-	3,  // 6: ducklingdb.proto.RequestUnion.put:type_name -> ducklingdb.proto.PutRequest
-	5,  // 7: ducklingdb.proto.RequestUnion.delete:type_name -> ducklingdb.proto.DeleteRequest
-	7,  // 8: ducklingdb.proto.RequestUnion.scan:type_name -> ducklingdb.proto.ScanRequest
-	2,  // 9: ducklingdb.proto.ResponseUnion.get:type_name -> ducklingdb.proto.GetResponse
-	4,  // 10: ducklingdb.proto.ResponseUnion.put:type_name -> ducklingdb.proto.PutResponse
-	6,  // 11: ducklingdb.proto.ResponseUnion.delete:type_name -> ducklingdb.proto.DeleteResponse
-	8,  // 12: ducklingdb.proto.ResponseUnion.scan:type_name -> ducklingdb.proto.ScanResponse
-	0,  // 13: ducklingdb.proto.BatchRequest.header:type_name -> ducklingdb.proto.Header
-	9,  // 14: ducklingdb.proto.BatchRequest.requests:type_name -> ducklingdb.proto.RequestUnion
-	10, // 15: ducklingdb.proto.BatchResponse.responses:type_name -> ducklingdb.proto.ResponseUnion
-	18, // 16: ducklingdb.proto.BatchResponse.error:type_name -> ducklingdb.proto.Error
-	13, // 17: ducklingdb.proto.BatchResponse.not_leader:type_name -> ducklingdb.proto.NotLeaderError
-	18, // [18:18] is the sub-list for method output_type
-	18, // [18:18] is the sub-list for method input_type
-	18, // [18:18] is the sub-list for extension type_name
-	18, // [18:18] is the sub-list for extension extendee
-	0,  // [0:18] is the sub-list for field type_name
+	27, // 0: ducklingdb.proto.Header.timestamp:type_name -> ducklingdb.proto.Timestamp
+	28, // 1: ducklingdb.proto.Header.txn:type_name -> ducklingdb.proto.TxnMeta
+	29, // 2: ducklingdb.proto.GetResponse.value:type_name -> ducklingdb.proto.Value
+	29, // 3: ducklingdb.proto.PutRequest.value:type_name -> ducklingdb.proto.Value
+	30, // 4: ducklingdb.proto.ScanResponse.rows:type_name -> ducklingdb.proto.KeyValue
+	27, // 5: ducklingdb.proto.RefreshRequest.from:type_name -> ducklingdb.proto.Timestamp
+	31, // 6: ducklingdb.proto.HeartbeatTxnResponse.status:type_name -> ducklingdb.proto.TxnStatus
+	27, // 7: ducklingdb.proto.EndTxnResponse.commit_timestamp:type_name -> ducklingdb.proto.Timestamp
+	32, // 8: ducklingdb.proto.PushTxnRequest.intent:type_name -> ducklingdb.proto.Intent
+	27, // 9: ducklingdb.proto.PushTxnRequest.above:type_name -> ducklingdb.proto.Timestamp
+	31, // 10: ducklingdb.proto.PushTxnResponse.status:type_name -> ducklingdb.proto.TxnStatus
+	27, // 11: ducklingdb.proto.PushTxnResponse.write_timestamp:type_name -> ducklingdb.proto.Timestamp
+	31, // 12: ducklingdb.proto.ResolveIntentRequest.status:type_name -> ducklingdb.proto.TxnStatus
+	27, // 13: ducklingdb.proto.ResolveIntentRequest.timestamp:type_name -> ducklingdb.proto.Timestamp
+	1,  // 14: ducklingdb.proto.RequestUnion.get:type_name -> ducklingdb.proto.GetRequest
+	3,  // 15: ducklingdb.proto.RequestUnion.put:type_name -> ducklingdb.proto.PutRequest
+	5,  // 16: ducklingdb.proto.RequestUnion.delete:type_name -> ducklingdb.proto.DeleteRequest
+	7,  // 17: ducklingdb.proto.RequestUnion.scan:type_name -> ducklingdb.proto.ScanRequest
+	9,  // 18: ducklingdb.proto.RequestUnion.refresh:type_name -> ducklingdb.proto.RefreshRequest
+	11, // 19: ducklingdb.proto.RequestUnion.heartbeat_txn:type_name -> ducklingdb.proto.HeartbeatTxnRequest
+	13, // 20: ducklingdb.proto.RequestUnion.end_txn:type_name -> ducklingdb.proto.EndTxnRequest
+	15, // 21: ducklingdb.proto.RequestUnion.push_txn:type_name -> ducklingdb.proto.PushTxnRequest
+	17, // 22: ducklingdb.proto.RequestUnion.resolve_intent:type_name -> ducklingdb.proto.ResolveIntentRequest
+	19, // 23: ducklingdb.proto.RequestUnion.remove_txn:type_name -> ducklingdb.proto.RemoveTxnRequest
+	2,  // 24: ducklingdb.proto.ResponseUnion.get:type_name -> ducklingdb.proto.GetResponse
+	4,  // 25: ducklingdb.proto.ResponseUnion.put:type_name -> ducklingdb.proto.PutResponse
+	6,  // 26: ducklingdb.proto.ResponseUnion.delete:type_name -> ducklingdb.proto.DeleteResponse
+	8,  // 27: ducklingdb.proto.ResponseUnion.scan:type_name -> ducklingdb.proto.ScanResponse
+	10, // 28: ducklingdb.proto.ResponseUnion.refresh:type_name -> ducklingdb.proto.RefreshResponse
+	12, // 29: ducklingdb.proto.ResponseUnion.heartbeat_txn:type_name -> ducklingdb.proto.HeartbeatTxnResponse
+	14, // 30: ducklingdb.proto.ResponseUnion.end_txn:type_name -> ducklingdb.proto.EndTxnResponse
+	16, // 31: ducklingdb.proto.ResponseUnion.push_txn:type_name -> ducklingdb.proto.PushTxnResponse
+	18, // 32: ducklingdb.proto.ResponseUnion.resolve_intent:type_name -> ducklingdb.proto.ResolveIntentResponse
+	20, // 33: ducklingdb.proto.ResponseUnion.remove_txn:type_name -> ducklingdb.proto.RemoveTxnResponse
+	0,  // 34: ducklingdb.proto.BatchRequest.header:type_name -> ducklingdb.proto.Header
+	21, // 35: ducklingdb.proto.BatchRequest.requests:type_name -> ducklingdb.proto.RequestUnion
+	22, // 36: ducklingdb.proto.BatchResponse.responses:type_name -> ducklingdb.proto.ResponseUnion
+	33, // 37: ducklingdb.proto.BatchResponse.error:type_name -> ducklingdb.proto.Error
+	26, // 38: ducklingdb.proto.BatchResponse.not_leader:type_name -> ducklingdb.proto.NotLeaderError
+	27, // 39: ducklingdb.proto.BatchResponse.write_timestamp:type_name -> ducklingdb.proto.Timestamp
+	27, // 40: ducklingdb.proto.BatchResponse.observed:type_name -> ducklingdb.proto.Timestamp
+	27, // 41: ducklingdb.proto.BatchResponse.now:type_name -> ducklingdb.proto.Timestamp
+	27, // 42: ducklingdb.proto.Command.now:type_name -> ducklingdb.proto.Timestamp
+	23, // 43: ducklingdb.proto.Command.batch:type_name -> ducklingdb.proto.BatchRequest
+	44, // [44:44] is the sub-list for method output_type
+	44, // [44:44] is the sub-list for method input_type
+	44, // [44:44] is the sub-list for extension type_name
+	44, // [44:44] is the sub-list for extension extendee
+	0,  // [0:44] is the sub-list for field type_name
 }
 
 func init() { file_internal_proto_api_proto_init() }
@@ -960,17 +1922,29 @@ func file_internal_proto_api_proto_init() {
 		return
 	}
 	file_internal_proto_data_proto_init()
-	file_internal_proto_api_proto_msgTypes[9].OneofWrappers = []any{
+	file_internal_proto_api_proto_msgTypes[21].OneofWrappers = []any{
 		(*RequestUnion_Get)(nil),
 		(*RequestUnion_Put)(nil),
 		(*RequestUnion_Delete)(nil),
 		(*RequestUnion_Scan)(nil),
+		(*RequestUnion_Refresh)(nil),
+		(*RequestUnion_HeartbeatTxn)(nil),
+		(*RequestUnion_EndTxn)(nil),
+		(*RequestUnion_PushTxn)(nil),
+		(*RequestUnion_ResolveIntent)(nil),
+		(*RequestUnion_RemoveTxn)(nil),
 	}
-	file_internal_proto_api_proto_msgTypes[10].OneofWrappers = []any{
+	file_internal_proto_api_proto_msgTypes[22].OneofWrappers = []any{
 		(*ResponseUnion_Get)(nil),
 		(*ResponseUnion_Put)(nil),
 		(*ResponseUnion_Delete)(nil),
 		(*ResponseUnion_Scan)(nil),
+		(*ResponseUnion_Refresh)(nil),
+		(*ResponseUnion_HeartbeatTxn)(nil),
+		(*ResponseUnion_EndTxn)(nil),
+		(*ResponseUnion_PushTxn)(nil),
+		(*ResponseUnion_ResolveIntent)(nil),
+		(*ResponseUnion_RemoveTxn)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -978,7 +1952,7 @@ func file_internal_proto_api_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_proto_api_proto_rawDesc), len(file_internal_proto_api_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   14,
+			NumMessages:   27,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

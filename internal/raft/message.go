@@ -1,5 +1,7 @@
 package raft
 
+import "github.com/duchm1606/ducklingdb/internal/util/hlc"
+
 // StateType is the role of a RawNode.
 type StateType uint8
 
@@ -80,6 +82,9 @@ type Message struct {
 	RejectHint uint64   // follower's last log index (fast backtrack)
 	Snapshot   Snapshot // populated for MsgSnap
 	ReadSeq    uint64   // MsgHeartbeat: latest ReadIndex request; echoed in MsgHeartbeatResp
+
+	// Clock belongs to the host, which sets it when sending. Raft ignores it.
+	Clock hlc.Timestamp
 }
 
 // HardState is durable Raft state that must be persisted before responding to RPCs.
