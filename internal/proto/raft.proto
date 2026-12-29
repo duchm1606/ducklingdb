@@ -37,6 +37,7 @@ message RaftMessage {
   uint64 reject_hint = 10; // follower's last log index for fast nextIndex backtrack
   repeated RaftEntry entries = 11;
   RaftSnapshot snapshot = 12; // populated for MsgSnap
+  uint64 read_seq    = 13; // ReadIndex request being confirmed (MsgHeartbeat, echoed in its response)
 }
 
 // RaftMessageResponse is the empty acknowledgement from Step RPC.

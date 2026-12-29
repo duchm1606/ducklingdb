@@ -61,7 +61,7 @@ func (ms *memStorage) AppendEntries(entries []Entry) error {
 		case off >= len(ms.entries):
 			ms.entries = append(ms.entries, e)
 		default:
-			ms.entries[off] = e
+			ms.entries = append(ms.entries[:off:off], e)
 		}
 	}
 	return nil

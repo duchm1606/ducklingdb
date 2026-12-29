@@ -119,6 +119,11 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	for _, seed := range cfg.JoinAddrs {
 		g.AddPeer(seed)
 	}
+	// Gossip with every group member, not just the seed: if the seed were the
+	// only link, losing it would leave the others unable to find each other.
+	for _, peer := range cfg.Peers {
+		g.AddPeer(peer)
+	}
 
 	clockMonitor := rpc.NewRemoteClockMonitor(cfg.MaxOffset)
 
@@ -204,7 +209,20 @@ func (n *Node) startRaftReplica() {
 		n.initReplica([]uint64{uint64(n.id)})
 		return
 	}
-	go func() {
+	// A group that has formed before does not need all its members back to find
+	// out who they are, only a quorum to make progress.
+	if ids, err := loadRaftGroup(n.engine, n.peerAddrs); err != nil {
+		log.Printf("[raft] ignoring stored group membership: %v", err)
+	} else if ids != nil {
+		n.addrMu.Lock()
+		for i, addr := range n.peerAddrs {
+			n.addrToNodeID[addr] = ids[i]
+		}
+		n.addrMu.Unlock()
+		n.initReplica(ids)
+		return
+	}
+	n.stopper.RunWorker(func() {
 		// Retry with backoff rather than giving up. Returning after one failed
 		// attempt left getReplica() nil forever, so a node that merely started
 		// before its peers became permanently unable to accept writes —
@@ -214,10 +232,13 @@ func (n *Node) startRaftReplica() {
 		for {
 			peerIDs, err := n.waitForPeerIDs(n.peerResolveTimeout)
 			if err == nil {
+				err = saveRaftGroup(n.engine, n.peerAddrs, peerIDs)
+			}
+			if err == nil {
 				n.initReplica(peerIDs)
 				return
 			}
-			log.Printf("[raft] could not resolve peer NodeIDs (retrying in %s): %v", backoff, err)
+			log.Printf("[raft] could not form the group (retrying in %s): %v", backoff, err)
 			select {
 			case <-time.After(backoff):
 			case <-n.stopper.ShouldStop():
@@ -227,7 +248,7 @@ func (n *Node) startRaftReplica() {
 				backoff *= 2
 			}
 		}
-	}()
+	})
 }
 
 func (n *Node) initReplica(peerIDs []uint64) {
@@ -235,9 +256,8 @@ func (n *Node) initReplica(peerIDs []uint64) {
 	storage := raft.NewLSMLogStorage(n.engine)
 	rn := raft.NewRawNode(uint64(n.id), peerIDs, storage)
 	bh := kvserver.NewBatchHandler(n.engine, n.clock)
-	r := kvserver.NewReplica(uint64(n.id), rn, storage, bh, func(msgs []raft.Message) {
-		n.sendRaftMessages(msgs)
-	})
+	transport := newRaftTransport(uint64(n.id), n.nodeAddress, n.rpcContext, n.stopper)
+	r := kvserver.NewReplica(uint64(n.id), rn, storage, bh, transport.send)
 	n.replicaMu.Lock()
 	n.replica = r
 	n.replicaMu.Unlock()
@@ -277,52 +297,13 @@ func (n *Node) waitForPeerIDs(timeout time.Duration) ([]uint64, error) {
 		if allFound {
 			return found, nil
 		}
-		time.Sleep(200 * time.Millisecond)
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-n.stopper.ShouldStop():
+			return nil, errors.New("node is stopping")
+		}
 	}
 	return nil, fmt.Errorf("timeout waiting for peer NodeIDs")
-}
-
-func (n *Node) sendRaftMessages(msgs []raft.Message) {
-	for _, m := range msgs {
-		m := m
-		go func() {
-			var targetAddr string
-			n.addrMu.RLock()
-			for addr, id := range n.addrToNodeID {
-				if id == m.To {
-					targetAddr = addr
-					break
-				}
-			}
-			n.addrMu.RUnlock()
-			if targetAddr == "" {
-				return
-			}
-			conn, err := n.rpcContext.GRPCDialNode(targetAddr)
-			if err != nil {
-				return
-			}
-			client := pb.NewRaftServiceClient(conn)
-			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			defer cancel()
-			// A failed send used to be discarded. For most message types Raft
-			// retries on the next tick, so a dropped heartbeat/append is
-			// self-healing — but a dropped MsgSnap silently strands the target
-			// (its log may be compacted past what MsgApp can serve), so surface
-			// every failure and call out MsgSnap specifically. Delivery is still
-			// retried by the leader's next sendAppend, which does not advance
-			// matchIndex until the follower acks.
-			if _, err := client.Step(ctx, raftMessageToProto(m)); err != nil {
-				if m.Type == raft.MsgSnap {
-					log.Printf("[raft] node %d: MsgSnap to %d failed: %v (follower will be retried)",
-						n.id, m.To, err)
-				} else {
-					log.Printf("[raft] node %d: Step %d to %d failed: %v",
-						n.id, m.Type, m.To, err)
-				}
-			}
-		}()
-	}
 }
 
 // startHeartbeatWorker periodically pings all gossip peers, measures clock
@@ -361,14 +342,13 @@ func (n *Node) measurePeerOffsets() {
 }
 
 func (n *Node) Stop() {
-	// Stop the Raft Ready loop before closing the engine it writes to.
-	// Otherwise run() keeps ticking every 10ms and calls SaveHardState /
-	// AppendEntries against a closed WAL — and in tests, against a directory
-	// the framework is about to delete.
+	// Order matters. Background workers go first, because one of them creates
+	// the replica: afterwards there either is one or never will be. Then the
+	// replica, whose loop writes to the engine, and the engine last.
+	n.stopper.Stop()
 	if r := n.getReplica(); r != nil {
 		r.Stop()
 	}
-	n.stopper.Stop()
 	n.rpcServer.Stop()
 	n.rpcContext.Close()
 	n.engine.Close()
@@ -392,10 +372,10 @@ func normalizeAddr(addr string) string {
 func (n *Node) NodeID() NodeID                        { return n.id }
 func (n *Node) ClusterID() ClusterID                  { return n.clusterID }
 
-// leaderAddress resolves a leader NodeID to a dialable address via the gossiped
-// node descriptors. Returns "" when the leader is unknown (id 0, or not yet
-// observed in gossip) — the client should then retry rather than redirect.
-func (n *Node) leaderAddress(id uint64) string {
+// nodeAddress resolves a NodeID to a dialable address via the gossiped node
+// descriptors. Returns "" when the node is unknown (id 0, or not yet observed in
+// gossip) — a client looking for the leader should then retry, not redirect.
+func (n *Node) nodeAddress(id uint64) string {
 	if id == 0 {
 		return ""
 	}
@@ -494,8 +474,22 @@ func (s *nodeServer) notLeader(r *kvserver.Replica) *pb.NotLeaderError {
 	}
 	return &pb.NotLeaderError{
 		LeaderNodeId:  leader,
-		LeaderAddress: s.node.leaderAddress(leader),
+		LeaderAddress: s.node.nodeAddress(leader),
 	}
+}
+
+// redirectFor returns the redirect to send when err says leadership was lost
+// after the entry gate had passed, or nil for any other error. The address may
+// be empty: during an election nobody knows the new leader yet, and the client
+// waits and retries.
+func (s *nodeServer) redirectFor(r *kvserver.Replica, err error) *pb.NotLeaderError {
+	if !errors.Is(err, kvserver.ErrNotLeader) {
+		return nil
+	}
+	if nl := s.notLeader(r); nl != nil {
+		return nl
+	}
+	return &pb.NotLeaderError{}
 }
 
 // Batch serves the public KV API.
@@ -517,6 +511,12 @@ func (s *nodeServer) Batch(ctx context.Context, req *pb.BatchRequest) (*pb.Batch
 		return &pb.BatchResponse{NotLeader: nl}, nil
 	}
 	if !hasWrite {
+		if err := r.ReadBarrier(ctx); err != nil {
+			if nl := s.redirectFor(r, err); nl != nil {
+				return &pb.BatchResponse{NotLeader: nl}, nil
+			}
+			return nil, err
+		}
 		return s.batch.Batch(ctx, req)
 	}
 	data, err := proto.Marshal(req)
@@ -533,10 +533,8 @@ func (s *nodeServer) Batch(ctx context.Context, req *pb.BatchRequest) (*pb.Batch
 		}
 		// Leadership was lost between the gate above and Propose (rare race):
 		// surface the same typed redirect rather than a bare transport error.
-		if errors.Is(err, kvserver.ErrNotLeader) {
-			if nl := s.notLeader(r); nl != nil {
-				return &pb.BatchResponse{NotLeader: nl}, nil
-			}
+		if nl := s.redirectFor(r, err); nl != nil {
+			return &pb.BatchResponse{NotLeader: nl}, nil
 		}
 		return nil, err
 	}
@@ -568,12 +566,21 @@ func (s *nodeServer) ExecSQL(ctx context.Context, req *pb.SQLRequest) (*pb.SQLRe
 	if nl := s.notLeader(r); nl != nil {
 		return &pb.SQLResponse{NotLeader: nl}, nil
 	}
-	sender := func(sctx context.Context, batch *pb.BatchRequest) (*pb.BatchResponse, error) {
+	// Every statement reads: a SELECT its rows, a write the table's schema.
+	if err := r.ReadBarrier(ctx); err != nil {
+		if nl := s.redirectFor(r, err); nl != nil {
+			return &pb.SQLResponse{NotLeader: nl}, nil
+		}
+		return nil, err
+	}
+	// Use the RPC's context, not the executor's: when the client gives up on a
+	// write that cannot reach a quorum, the server should stop waiting too.
+	sender := func(_ context.Context, batch *pb.BatchRequest) (*pb.BatchResponse, error) {
 		data, err := proto.Marshal(batch)
 		if err != nil {
 			return nil, err
 		}
-		if err := r.Propose(sctx, data); err != nil {
+		if err := r.Propose(ctx, data); err != nil {
 			return nil, err
 		}
 		return &pb.BatchResponse{}, nil
@@ -584,10 +591,8 @@ func (s *nodeServer) ExecSQL(ctx context.Context, req *pb.SQLRequest) (*pb.SQLRe
 	if err != nil {
 		// Leadership lost mid-execution (rare race): same typed redirect as the
 		// entry gate, not a bare string.
-		if errors.Is(err, kvserver.ErrNotLeader) {
-			if nl := s.notLeader(r); nl != nil {
-				return &pb.SQLResponse{NotLeader: nl}, nil
-			}
+		if nl := s.redirectFor(r, err); nl != nil {
+			return &pb.SQLResponse{NotLeader: nl}, nil
 		}
 		return &pb.SQLResponse{Error: err.Error()}, nil
 	}

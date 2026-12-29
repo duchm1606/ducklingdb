@@ -3,6 +3,7 @@ package raft
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 var (
@@ -51,8 +52,7 @@ type LogStorage interface {
 // machine; Advance() clears it.
 type RaftLog struct {
 	storage         LogStorage
-	unstable        []Entry // entries not yet persisted to LogStorage
-	offset          uint64  // last persisted index
+	unstable        []Entry // entries not yet persisted; they shadow storage from unstable[0].Index up
 	committed       uint64
 	applied         uint64
 	pendingSnapshot Snapshot
@@ -78,8 +78,6 @@ func newRaftLog(storage LogStorage) *RaftLog {
 	}
 	return &RaftLog{
 		storage:   storage,
-		unstable:  nil,
-		offset:    lastIdx,
 		committed: committed,
 		applied:   floor,
 	}
@@ -97,17 +95,19 @@ func (l *RaftLog) hasPendingSnapshot() bool {
 	return !l.pendingSnapshot.IsEmpty()
 }
 
-// restore prepares the log to receive a snapshot. The caller (RawNode)
-// invokes this when MsgSnap arrives. The snapshot becomes pendingSnapshot,
-// committed/applied bump to the snapshot's index, and any unstable entries
-// at or below the snapshot index are dropped.
+// restore prepares the log to receive a snapshot. The caller (RawNode) invokes
+// this when MsgSnap arrives.
 //
-// Returns false if the snapshot does not advance us — we already have an
-// entry at or past snap.Index whose term matches snap.Term. In that case
-// the leader's snapshot is redundant; we can keep replicating via the log.
+// Returns false if the snapshot is redundant: we have already committed past
+// it, or our log matches the leader's at its index and so already contains
+// everything it covers. Otherwise our log diverges from the leader's, the
+// snapshot becomes pendingSnapshot, and the entire local log is discarded.
 func (l *RaftLog) restore(snap Snapshot) bool {
 	if snap.Metadata.Index <= l.committed {
-		// We've already committed past this snapshot.
+		return false
+	}
+	if t, err := l.term(snap.Metadata.Index); err == nil && t == snap.Metadata.Term {
+		l.commitTo(snap.Metadata.Index)
 		return false
 	}
 	l.pendingSnapshot = snap
@@ -115,18 +115,7 @@ func (l *RaftLog) restore(snap Snapshot) bool {
 	if l.applied < snap.Metadata.Index {
 		l.applied = snap.Metadata.Index
 	}
-	// Drop any unstable entries at or below the snapshot — the snapshot
-	// supersedes them. Anything strictly above stays valid.
-	if len(l.unstable) > 0 {
-		i := 0
-		for i < len(l.unstable) && l.unstable[i].Index <= snap.Metadata.Index {
-			i++
-		}
-		l.unstable = l.unstable[i:]
-	}
-	if l.offset < snap.Metadata.Index {
-		l.offset = snap.Metadata.Index
-	}
+	l.unstable = nil
 	return true
 }
 
@@ -136,10 +125,10 @@ func (l *RaftLog) lastIndex() uint64 {
 	if n := len(l.unstable); n > 0 {
 		return l.unstable[n-1].Index
 	}
-	idx, _ := l.storage.LastIndex()
-	if l.pendingSnapshot.Metadata.Index > idx {
+	if l.hasPendingSnapshot() {
 		return l.pendingSnapshot.Metadata.Index
 	}
+	idx, _ := l.storage.LastIndex()
 	return idx
 }
 
@@ -155,42 +144,71 @@ func (l *RaftLog) term(index uint64) (uint64, error) {
 	if index == 0 {
 		return 0, nil
 	}
-	// Check unstable entries
 	if len(l.unstable) > 0 {
 		first := l.unstable[0].Index
-		last := l.unstable[len(l.unstable)-1].Index
-		if index >= first && index <= last {
+		if index >= first+uint64(len(l.unstable)) {
+			return 0, errUnavailable
+		}
+		if index >= first {
 			return l.unstable[index-first].Term, nil
 		}
 	}
-	// The pending snapshot answers for its anchor index — its underlying
-	// log entry may have been compacted away on the leader's side.
-	if !l.pendingSnapshot.IsEmpty() && index == l.pendingSnapshot.Metadata.Index {
-		return l.pendingSnapshot.Metadata.Term, nil
+	// A pending snapshot replaces everything in storage.
+	if l.hasPendingSnapshot() {
+		switch snap := l.pendingSnapshot.Metadata; {
+		case index == snap.Index:
+			return snap.Term, nil
+		case index < snap.Index:
+			return 0, ErrCompacted
+		default:
+			return 0, errUnavailable
+		}
 	}
-	// Fallback to stable storage
 	return l.storage.Term(index)
 }
 
-// append adds unstable entries to the log. Conflicting entries are truncated.
-// Returns the last index after appending.
+// maybeAppend applies a leader's MsgApp to the log. It returns the index of the
+// last entry now known to match the leader's log, or false if the log does not
+// contain (prevIndex, prevTerm) and nothing was changed.
+//
+// Two rules here carry Raft's safety argument:
+//
+//   - Only a genuine conflict truncates. Messages can be delayed or duplicated,
+//     so a request may describe a prefix of what we already hold; dropping the
+//     rest would lose entries the leader has counted towards a quorum.
+//   - Only what this message covers is acknowledged or committed. Entries we
+//     hold beyond it have not been compared with the leader's log.
+func (l *RaftLog) maybeAppend(prevIndex, prevTerm, commit uint64, entries []Entry) (uint64, bool) {
+	if t, err := l.term(prevIndex); err != nil || t != prevTerm {
+		return 0, false
+	}
+	for i, e := range entries {
+		if t, err := l.term(e.Index); err == nil && t == e.Term {
+			continue
+		}
+		if e.Index <= l.committed {
+			panic(fmt.Sprintf("raft: leader conflicts with committed entry %d (committed=%d)", e.Index, l.committed))
+		}
+		l.append(entries[i:]...)
+		break
+	}
+	matched := prevIndex + uint64(len(entries))
+	l.commitTo(min(commit, matched))
+	return matched, true
+}
+
+// append adds entries to the end of the log, replacing any existing suffix that
+// starts at or after the first of them. Returns the last index afterwards.
 func (l *RaftLog) append(entries ...Entry) uint64 {
 	if len(entries) == 0 {
 		return l.lastIndex()
 	}
-	// Truncate conflicting unstable entries
-	first := entries[0].Index
-	if len(l.unstable) > 0 && first <= l.unstable[len(l.unstable)-1].Index {
-		// Truncate at the conflict point
-		cutAt := int(first - l.unstable[0].Index)
-		if cutAt < 0 {
-			cutAt = 0
-		}
-		if cutAt <= len(l.unstable) {
-			l.unstable = l.unstable[:cutAt]
-		}
+	keep := 0
+	for keep < len(l.unstable) && l.unstable[keep].Index < entries[0].Index {
+		keep++
 	}
-	l.unstable = append(l.unstable, entries...)
+	// Clip so the append reallocates: a Ready may still reference the old suffix.
+	l.unstable = append(slices.Clip(l.unstable[:keep]), entries...)
 	return l.lastIndex()
 }
 
@@ -200,8 +218,11 @@ func (l *RaftLog) entries(lo, hi uint64) []Entry {
 		return nil
 	}
 	var result []Entry
-	// From stable storage
+	// From stable storage, up to where unstable entries take over.
 	stableMax, _ := l.storage.LastIndex()
+	if len(l.unstable) > 0 {
+		stableMax = min(stableMax, l.unstable[0].Index-1)
+	}
 	if lo <= stableMax {
 		hiStable := hi
 		if hiStable > stableMax+1 {
@@ -259,7 +280,7 @@ func (l *RaftLog) nextEntries() []Entry {
 	return nil
 }
 
-// unstableEntries returns entries not yet persisted (index > offset).
+// unstableEntries returns entries not yet persisted.
 func (l *RaftLog) unstableEntries() []Entry {
 	if len(l.unstable) == 0 {
 		return nil
@@ -273,18 +294,13 @@ func (l *RaftLog) stableTo(index, term uint64) {
 		return
 	}
 	first := l.unstable[0].Index
-	if index < first {
+	if index < first || index >= first+uint64(len(l.unstable)) {
 		return
 	}
 	if l.unstable[index-first].Term != term {
 		return
 	}
-	i := int(index - first + 1)
-	if i > len(l.unstable) {
-		i = len(l.unstable)
-	}
-	l.unstable = l.unstable[i:]
-	l.offset = index
+	l.unstable = l.unstable[index-first+1:]
 }
 
 // isUpToDate returns true if (lastIndex, lastTerm) is at least as up-to-date

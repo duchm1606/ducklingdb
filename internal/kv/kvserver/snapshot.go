@@ -6,16 +6,13 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/duchm1606/ducklingdb/internal/keys"
 	"github.com/duchm1606/ducklingdb/internal/storage"
 )
 
-// raftPrefix is the namespace this Replica owns for its Raft state
-// (HardState, log entries, applied index, snapshot). Snapshot creation
-// excludes these keys — they are per-replica, not part of the state machine.
-var raftPrefix = []byte("\x00raft/")
-
-// serializeEngineState walks the engine and writes every non-Raft key-value
-// pair into a length-prefixed binary blob.
+// serializeEngineState walks the engine and writes every replicated key-value
+// pair into a length-prefixed binary blob. Node-local state (see package keys)
+// is not part of the state machine and is left out.
 //
 // Format:
 //
@@ -26,8 +23,7 @@ var raftPrefix = []byte("\x00raft/")
 //	  [keyLen bytes: key]
 //	  [valLen bytes: value]
 //
-// Reading this back via deserializeEngineState gives an exact set of
-// (key, value) pairs the apply path can write into a fresh engine.
+// stageEngineSnapshot reads this format back.
 //
 // Note: this serializes the full current state. For large ranges, production
 // systems stream snapshots in chunks; DucklingDB's M4 keeps everything in
@@ -50,9 +46,7 @@ func serializeEngineState(eng storage.Engine) ([]byte, error) {
 	scratch := make([]byte, 8)
 	for ok := iter.Seek([]byte{}); ok; ok = iter.Next() {
 		k := iter.Key()
-		if bytes.HasPrefix(k, raftPrefix) {
-			// Skip Raft-private state; it's per-replica and not part of the
-			// state machine snapshot. The receiver maintains its own Raft state.
+		if keys.IsLocal(k) {
 			continue
 		}
 		// Iterator-level tombstones are not surfaced as Keys here (the engine's
@@ -82,11 +76,9 @@ func serializeEngineState(eng storage.Engine) ([]byte, error) {
 	return out, nil
 }
 
-// applyEngineSnapshot writes the (key, value) pairs encoded in data into eng.
-// It does not clear the engine first — callers are expected to do that, or to
-// accept that pre-existing keys not present in the snapshot remain. For the
-// Raft snapshot install path the caller wipes user-data keys first.
-func applyEngineSnapshot(eng storage.Engine, data []byte) error {
+// stageEngineSnapshot adds the (key, value) pairs encoded in data to b. Keys
+// that are absent from the snapshot are untouched; see stageClearStateMachine.
+func stageEngineSnapshot(b storage.Batch, data []byte) error {
 	if len(data) < 8 {
 		return fmt.Errorf("snapshot: data too short (%d bytes)", len(data))
 	}
@@ -112,38 +104,23 @@ func applyEngineSnapshot(eng storage.Engine, data []byte) error {
 		if _, err := io.ReadFull(r, v); err != nil {
 			return fmt.Errorf("snapshot: read entry %d value: %w", i, err)
 		}
-		if err := eng.Put(k, v); err != nil {
-			return fmt.Errorf("snapshot: put entry %d: %w", i, err)
-		}
+		b.Put(k, v)
 	}
 	return nil
 }
 
-// clearStateMachine deletes every non-Raft key from eng. Used before
-// installing an incoming snapshot so the resulting state exactly matches
-// the leader's at the snapshot's anchor index.
-func clearStateMachine(eng storage.Engine) error {
+// stageClearStateMachine adds a deletion to b for every replicated key in eng, so
+// that the state afterwards is exactly what the snapshot staged next contains.
+func stageClearStateMachine(eng storage.Engine, b storage.Batch) error {
 	iter, err := eng.NewIterator()
 	if err != nil {
 		return err
 	}
 	defer iter.Close()
 
-	// Collect keys first; deleting while iterating is not supported by the
-	// LSM iterator's snapshot semantics.
-	var toDelete [][]byte
 	for ok := iter.Seek([]byte{}); ok; ok = iter.Next() {
-		k := iter.Key()
-		if bytes.HasPrefix(k, raftPrefix) {
-			continue
-		}
-		kc := make([]byte, len(k))
-		copy(kc, k)
-		toDelete = append(toDelete, kc)
-	}
-	for _, k := range toDelete {
-		if err := eng.Delete(k); err != nil {
-			return fmt.Errorf("snapshot: clear key %x: %w", k, err)
+		if k := iter.Key(); !keys.IsLocal(k) {
+			b.Delete(k)
 		}
 	}
 	return nil

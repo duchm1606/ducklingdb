@@ -8,7 +8,11 @@ package client
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	pb "github.com/duchm1606/ducklingdb/internal/proto"
 	"github.com/duchm1606/ducklingdb/internal/rpc"
@@ -32,14 +36,22 @@ var ErrTooManyRedirects = errors.New("client: too many leader redirects")
 // whichever node currently leads. It is safe to reuse across calls; the
 // best-known leader address is remembered so a steady cluster is reached in one
 // hop after the first redirect.
+//
+// When the node it is talking to becomes unreachable, the call fails and the
+// client moves on to another node it knows for the next one. It does not retry
+// by itself: a connection that breaks mid-request leaves it unknown whether the
+// request took effect, and only the caller can tell if repeating it is safe.
 type Client struct {
 	rpcCtx *rpc.Context
 	addr   string
+	known  []string // every address seen, in rotation order
 }
 
-// New returns a Client that starts by contacting addr.
-func New(addr string) *Client {
-	return &Client{rpcCtx: rpc.NewContext(), addr: addr}
+// New returns a Client that starts by contacting the first of addrs. Listing
+// more than one lets it survive the loss of that node before any redirect has
+// taught it about the others.
+func New(addrs ...string) *Client {
+	return &Client{rpcCtx: rpc.NewContext(), addr: addrs[0], known: slices.Clone(addrs)}
 }
 
 // Close releases pooled connections.
@@ -55,6 +67,7 @@ func (c *Client) ExecSQL(ctx context.Context, sql string) (*pb.SQLResponse, erro
 		}
 		resp, err := pb.NewInternalClient(conn).ExecSQL(ctx, &pb.SQLRequest{Sql: sql})
 		if err != nil {
+			c.leaveUnreachable(err)
 			return nil, err
 		}
 		if resp.GetNotLeader() == nil {
@@ -77,6 +90,7 @@ func (c *Client) Batch(ctx context.Context, req *pb.BatchRequest) (*pb.BatchResp
 		}
 		resp, err := pb.NewInternalClient(conn).Batch(ctx, req)
 		if err != nil {
+			c.leaveUnreachable(err)
 			return nil, err
 		}
 		if resp.GetNotLeader() == nil {
@@ -89,6 +103,16 @@ func (c *Client) Batch(ctx context.Context, req *pb.BatchRequest) (*pb.BatchResp
 	return nil, ErrTooManyRedirects
 }
 
+// leaveUnreachable makes the next call start at a different known node if err
+// says the current one could not serve us at all.
+func (c *Client) leaveUnreachable(err error) {
+	if code := status.Code(err); code != codes.Unavailable && code != codes.DeadlineExceeded {
+		return
+	}
+	i := slices.Index(c.known, c.addr)
+	c.addr = c.known[(i+1)%len(c.known)]
+}
+
 // followRedirect points the client at the leader named in nl. When the leader's
 // address is known it switches immediately; when it is unknown (mid-election),
 // it waits briefly so the next attempt retries the same node once a leader has
@@ -96,6 +120,9 @@ func (c *Client) Batch(ctx context.Context, req *pb.BatchRequest) (*pb.BatchResp
 func (c *Client) followRedirect(ctx context.Context, nl *pb.NotLeaderError) error {
 	if addr := nl.GetLeaderAddress(); addr != "" && addr != c.addr {
 		c.addr = addr
+		if !slices.Contains(c.known, addr) {
+			c.known = append(c.known, addr)
+		}
 		return nil
 	}
 	select {

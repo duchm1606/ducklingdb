@@ -11,15 +11,19 @@ import (
 
 	pb "github.com/duchm1606/ducklingdb/internal/proto"
 	"github.com/duchm1606/ducklingdb/internal/raft"
+	"github.com/duchm1606/ducklingdb/internal/storage"
+	"github.com/duchm1606/ducklingdb/internal/storage/lsm"
 	"google.golang.org/protobuf/proto"
 )
 
 const tickInterval = 10 * time.Millisecond
 
-// snapshotThreshold is how many applied entries may accumulate beyond the log's
-// start before the Ready loop captures a snapshot and truncates. Small enough
-// that a busy replica does not carry an unbounded log; large enough that steady
-// single writes do not snapshot on every entry.
+// snapshotThreshold is the fewest applied entries beyond the log's start that
+// justify a snapshot. On top of it, the entries applied since the last snapshot
+// must add up to at least that snapshot's size. A snapshot copies the entire
+// state machine, so taking one every fixed number of writes would make each
+// write slower as the data grows; waiting for as many bytes of log as the
+// snapshot costs keeps the overhead proportional to what is written.
 const snapshotThreshold uint64 = 8
 
 type proposalMsg struct {
@@ -51,10 +55,38 @@ type appliedQuery struct {
 	respC chan uint64
 }
 
-// ErrNotLeader is returned by Propose when this replica is not the leader. The
-// server layer maps it to a typed pb.NotLeaderError (with the leader's address)
-// so both the Batch and ExecSQL entry points surface the same redirect shape.
-var ErrNotLeader = errors.New("not the leader")
+// pendingProposal is a command in the log whose proposer is waiting. The term
+// identifies it: if a different term commits at the same index, the command was
+// overwritten and will never be applied.
+type pendingProposal struct {
+	term   uint64
+	doneCh chan error
+}
+
+// readRequest asks the Ready loop to confirm that local state is current enough
+// to serve a linearizable read.
+type readRequest struct {
+	doneCh chan error
+}
+
+// readBatch is a group of reads sharing one leadership check, waiting for the
+// state machine to apply index.
+type readBatch struct {
+	index uint64
+	reads []readRequest
+}
+
+var (
+	// ErrNotLeader means this replica cannot serve the request, and that a
+	// rejected command was not and will not be applied, so it is safe to retry
+	// elsewhere. The server layer maps it to a typed pb.NotLeaderError (with the
+	// leader's address) so both the Batch and ExecSQL entry points surface the
+	// same redirect shape.
+	ErrNotLeader = raft.ErrNotLeader
+	// ErrAmbiguous means the command may or may not have been applied.
+	ErrAmbiguous = errors.New("command outcome is unknown")
+	errStopped   = errors.New("replica stopped")
+)
 
 // RequestError is a deterministic, per-request failure produced while applying
 // a command — a write-intent conflict, an unknown request type, and so on.
@@ -76,23 +108,26 @@ type Replica struct {
 	batch   *BatchHandler
 
 	propc    chan proposalMsg
+	readc    chan readRequest
 	stepc    chan raft.Message
 	snapc    chan snapshotRequest
 	appliedc chan appliedQuery
 	stopc    chan struct{}
 	ticker   *time.Ticker
 
-	mu      sync.Mutex
-	pending map[uint64]chan error // logIndex → done channel
-
-	// pendingProps holds proposals waiting for their log index assignment.
-	pendingProps []proposalMsg
+	// Touched only on the run() goroutine.
+	pending        map[uint64]pendingProposal // by log index
+	queuedReads    []readRequest              // not yet part of a leadership check
+	checkingReads  map[uint64][]readRequest   // by ReadState.Seq
+	confirmedReads []readBatch                // waiting for apply, in index order
 
 	// lastSnapIndex is the index of the most recent snapshot this replica has
 	// created or installed. Tracked in-process (rather than read from storage
 	// every cycle, which would deserialize the whole snapshot) so the Ready
 	// loop can decide truncation cheaply. Touched only on the run() goroutine.
 	lastSnapIndex uint64
+	lastSnapBytes int // size of that snapshot; 0 if unknown after a restart
+	logBytes      int // command bytes applied since then
 
 	// sendFn delivers outbound Raft messages.
 	// In production: sendFn sends via gRPC. In tests: delivers in-process.
@@ -108,8 +143,8 @@ type Replica struct {
 	// peers. Deterministic per-request failures are excluded — see RequestError.
 	applyErrs atomic.Uint64
 
-	// stopOnce ensures Stop() is idempotent and never double-closes stopc.
-	stopOnce sync.Once
+	stopOnce sync.Once      // guards closing stopc
+	loop     sync.WaitGroup // the run() goroutine
 }
 
 // NewReplica constructs a Replica. sendFn delivers outbound messages.
@@ -121,13 +156,16 @@ func NewReplica(id uint64, rn *raft.RawNode, storage *raft.LSMLogStorage,
 		storage:  storage,
 		batch:    batch,
 		propc:    make(chan proposalMsg, 16),
+		readc:    make(chan readRequest, 64),
 		stepc:    make(chan raft.Message, 64),
 		snapc:    make(chan snapshotRequest),
 		appliedc: make(chan appliedQuery),
 		stopc:    make(chan struct{}),
 		ticker:   time.NewTicker(tickInterval),
-		pending:  make(map[uint64]chan error),
+		pending:  make(map[uint64]pendingProposal),
 		sendFn:   sendFn,
+
+		checkingReads: make(map[uint64][]readRequest),
 	}
 }
 
@@ -138,11 +176,17 @@ func NewReplica(id uint64, rn *raft.RawNode, storage *raft.LSMLogStorage,
 // stopped from another (Node.Stop), which raced on that field. Creating it at
 // construction also means Stop() is safe on a Replica that was never started.
 func (r *Replica) Start() {
-	go r.run()
+	r.loop.Go(r.run)
 }
 
-// Stop shuts down the Ready loop. Safe to call multiple times.
+// Stop shuts down the Ready loop and waits for it to finish, after which the
+// engine may be closed. Safe to call multiple times.
 func (r *Replica) Stop() {
+	r.signalStop()
+	r.loop.Wait()
+}
+
+func (r *Replica) signalStop() {
 	r.stopOnce.Do(func() {
 		close(r.stopc)
 		r.ticker.Stop()
@@ -154,18 +198,37 @@ func (r *Replica) Stop() {
 func (r *Replica) Lead() uint64 { return r.leadID.Load() }
 
 // Propose submits a command and blocks until it is committed and applied.
-// Returns an error if the replica is not the leader or the context expires.
+//
+// ErrNotLeader guarantees the command had no effect. If the context expires or
+// the replica stops while waiting, the command may still be applied later.
 func (r *Replica) Propose(ctx context.Context, data []byte) error {
 	if r.leadID.Load() != r.id {
 		return ErrNotLeader
 	}
 	doneCh := make(chan error, 1)
+	return submit(ctx, r, r.propc, proposalMsg{data: data, doneCh: doneCh}, doneCh)
+}
+
+// ReadBarrier blocks until reading this replica's engine is linearizable: the
+// state then reflects every command acknowledged, by any node, before the call.
+// See raft.RawNode.ReadIndex for why the leader has to ask.
+func (r *Replica) ReadBarrier(ctx context.Context) error {
+	if r.leadID.Load() != r.id {
+		return ErrNotLeader
+	}
+	doneCh := make(chan error, 1)
+	return submit(ctx, r, r.readc, readRequest{doneCh: doneCh}, doneCh)
+}
+
+// submit hands msg to the Ready loop and waits for its answer on doneCh, which
+// must be buffered so the loop never blocks on a caller that has given up.
+func submit[T any](ctx context.Context, r *Replica, c chan<- T, msg T, doneCh <-chan error) error {
 	select {
-	case r.propc <- proposalMsg{data: data, doneCh: doneCh}:
+	case c <- msg:
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-r.stopc:
-		return errors.New("replica stopped")
+		return errStopped
 	}
 	select {
 	case err := <-doneCh:
@@ -173,7 +236,7 @@ func (r *Replica) Propose(ctx context.Context, data []byte) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-r.stopc:
-		return errors.New("replica stopped")
+		return errStopped
 	}
 }
 
@@ -194,8 +257,12 @@ func (r *Replica) run() {
 		case <-r.ticker.C:
 			r.rn.Tick()
 		case prop := <-r.propc:
-			r.pendingProps = append(r.pendingProps, prop)
-			r.rn.Propose(prop.data)
+			r.propose(prop)
+		case read := <-r.readc:
+			r.queuedReads = append(r.queuedReads, read)
+			for len(r.readc) > 0 { // share one leadership check
+				r.queuedReads = append(r.queuedReads, <-r.readc)
+			}
 		case msg := <-r.stepc:
 			r.rn.Step(msg)
 		case req := <-r.snapc:
@@ -204,13 +271,87 @@ func (r *Replica) run() {
 		case q := <-r.appliedc:
 			q.respC <- r.rn.Applied()
 		}
-		r.handleReady()
+		r.startQueuedReads()
+		if err := r.handleReady(); err != nil {
+			r.halt(err)
+			return
+		}
 	}
 }
 
-func (r *Replica) handleReady() {
-	if !r.rn.HasReady() {
+// halt takes the replica out of service after a failure to persist Raft state.
+// Continuing would mean voting, acknowledging or applying on the basis of state
+// that is not on disk, which can lose committed writes for the whole group. A
+// stopped replica only costs its group one member.
+func (r *Replica) halt(err error) {
+	log.Printf("replica %d: HALTED, no longer participating in Raft: %v", r.id, err)
+	r.leadID.Store(0)
+	r.signalStop()
+}
+
+func (r *Replica) propose(prop proposalMsg) {
+	index, term, err := r.rn.Propose(prop.data)
+	if err != nil {
+		prop.doneCh <- err
 		return
+	}
+	if old, ok := r.pending[index]; ok {
+		old.doneCh <- ErrNotLeader // overwritten: we lost and regained leadership
+	}
+	r.pending[index] = pendingProposal{term: term, doneCh: prop.doneCh}
+}
+
+// startQueuedReads begins a leadership check covering every queued read. Right
+// after an election the leader cannot answer yet; the reads then stay queued
+// until its first entry commits.
+func (r *Replica) startQueuedReads() {
+	if len(r.queuedReads) == 0 {
+		return
+	}
+	seq, err := r.rn.ReadIndex()
+	switch {
+	case err == nil:
+		r.checkingReads[seq] = r.queuedReads
+		r.queuedReads = nil
+	case !errors.Is(err, raft.ErrLeaderNotReady):
+		finishReads(r.queuedReads, err)
+		r.queuedReads = nil
+	}
+}
+
+// releaseReads completes confirmed reads the state machine has caught up with.
+func (r *Replica) releaseReads(states []raft.ReadState) {
+	for _, rs := range states {
+		r.confirmedReads = append(r.confirmedReads, readBatch{rs.Index, r.checkingReads[rs.Seq]})
+		delete(r.checkingReads, rs.Seq)
+	}
+	for len(r.confirmedReads) > 0 && r.confirmedReads[0].index <= r.rn.Applied() {
+		finishReads(r.confirmedReads[0].reads, nil)
+		r.confirmedReads = r.confirmedReads[1:]
+	}
+}
+
+// failReads rejects reads whose leadership check can no longer complete.
+func (r *Replica) failReads(err error) {
+	finishReads(r.queuedReads, err)
+	r.queuedReads = nil
+	for _, reads := range r.checkingReads {
+		finishReads(reads, err)
+	}
+	clear(r.checkingReads)
+}
+
+func finishReads(reads []readRequest, err error) {
+	for _, read := range reads {
+		read.doneCh <- err
+	}
+}
+
+// handleReady carries out one round of work for the RawNode. An error means
+// Raft state could not be persisted; nothing after the failed step has happened.
+func (r *Replica) handleReady() error {
+	if !r.rn.HasReady() {
+		return nil
 	}
 	rd := r.rn.Ready()
 
@@ -218,12 +359,15 @@ func (r *Replica) handleReady() {
 	// read it from any goroutine without racing against this write.
 	if rd.SoftState != nil {
 		r.leadID.Store(rd.SoftState.Lead)
+		if rd.SoftState.RaftState != raft.StateLeader {
+			r.failReads(ErrNotLeader)
+		}
 	}
 
 	// 1. Persist HardState
 	if !raft.IsEmptyHardState(rd.HardState) {
 		if err := r.storage.SaveHardState(rd.HardState); err != nil {
-			log.Printf("replica %d: save HardState: %v", r.id, err)
+			return fmt.Errorf("save HardState: %w", err)
 		}
 	}
 
@@ -233,30 +377,16 @@ func (r *Replica) handleReady() {
 	// top by Raft's normal append path.
 	if !rd.Snapshot.IsEmpty() {
 		if err := r.installSnapshot(rd.Snapshot); err != nil {
-			log.Printf("replica %d: install snapshot at index %d: %v",
-				r.id, rd.Snapshot.Metadata.Index, err)
-		} else {
-			log.Printf("replica %d: installed snapshot at index %d term %d (%d bytes)",
-				r.id, rd.Snapshot.Metadata.Index, rd.Snapshot.Metadata.Term,
-				len(rd.Snapshot.Data))
+			return fmt.Errorf("install snapshot at index %d: %w", rd.Snapshot.Metadata.Index, err)
 		}
+		log.Printf("replica %d: installed snapshot at index %d term %d (%d bytes)",
+			r.id, rd.Snapshot.Metadata.Index, rd.Snapshot.Metadata.Term,
+			len(rd.Snapshot.Data))
 	}
 
-	// 3. Persist Entries and assign pending proposal done channels
-	if len(rd.Entries) > 0 {
-		if err := r.storage.AppendEntries(rd.Entries); err != nil {
-			log.Printf("replica %d: append entries: %v", r.id, err)
-		}
-		// Match persisted entries to pending proposals (FIFO order).
-		for _, e := range rd.Entries {
-			if len(r.pendingProps) > 0 && e.Data != nil {
-				prop := r.pendingProps[0]
-				r.pendingProps = r.pendingProps[1:]
-				r.mu.Lock()
-				r.pending[e.Index] = prop.doneCh
-				r.mu.Unlock()
-			}
-		}
+	// 3. Persist Entries
+	if err := r.storage.AppendEntries(rd.Entries); err != nil {
+		return fmt.Errorf("append entries: %w", err)
 	}
 
 	// 4. Send messages to peers
@@ -266,25 +396,19 @@ func (r *Replica) handleReady() {
 
 	// 5. Apply committed entries
 	for _, entry := range rd.CommittedEntries {
-		r.applyEntry(entry)
-	}
-
-	// 5b. Durably record how far we have applied so that a crash between
-	// SaveHardState (which advances Commit) and here does not cause those
-	// entries to be silently skipped on restart.
-	if len(rd.CommittedEntries) > 0 {
-		last := rd.CommittedEntries[len(rd.CommittedEntries)-1]
-		if err := r.storage.SaveApplied(last.Index); err != nil {
-			log.Printf("replica %d: save applied index %d: %v", r.id, last.Index, err)
+		if err := r.applyEntry(entry); err != nil {
+			return fmt.Errorf("apply entry %d: %w", entry.Index, err)
 		}
 	}
 
 	// 6. Advance
 	r.rn.Advance(rd)
+	r.releaseReads(rd.ReadStates)
 
 	// 7. Bound the log: snapshot past the threshold and truncate up to the safe
 	// point. Runs after Advance so it reads the post-Advance applied watermark.
 	r.maybeSnapshotAndCompact()
+	return nil
 }
 
 // maybeSnapshotAndCompact bounds Raft log growth. Once more than
@@ -302,7 +426,7 @@ func (r *Replica) maybeSnapshotAndCompact() {
 	}
 	// Capture a fresh snapshot once enough entries have piled up beyond the log
 	// start, and only if we do not already have one at this watermark.
-	if applied > r.lastSnapIndex && applied+1 >= first+snapshotThreshold {
+	if applied > r.lastSnapIndex && applied+1 >= first+snapshotThreshold && r.logBytes >= r.lastSnapBytes {
 		if _, err := r.createSnapshotOnLoop(); err != nil {
 			log.Printf("replica %d: auto-snapshot at applied %d: %v", r.id, applied, err)
 		}
@@ -320,44 +444,38 @@ func (r *Replica) maybeSnapshotAndCompact() {
 	}
 }
 
-// installSnapshot wipes the state machine's user-data, applies the snapshot's
-// payload, persists the snapshot record, advances applied, and compacts the
-// log up to the snapshot's anchor index.
-//
-// The order is deliberately conservative:
-//  1. Wipe + apply: the state machine reaches the snapshot's view.
-//  2. SaveApplied(snap.Index): if we crash here, the engine has the snapshot's
-//     contents and the applied index agrees, so on restart we skip re-applying
-//     entries below the snapshot.
-//  3. SaveSnapshot: makes the snapshot durable on this replica so future
-//     restarts know about it (and Compact in step 4 is safe).
-//  4. Compact: reclaim log entries ≤ snap.Index. After this, FirstIndex moves
-//     forward.
-//
-// A crash between any two steps leaves the replica recoverable: SaveApplied
-// after SaveSnapshot would be equivalent semantically, but doing SaveApplied
-// first means a crash between (2) and (3) leaves the engine consistent with
-// the new applied index even if the snapshot record itself is missing — the
-// next leader will simply re-send the snapshot.
+// noteSnapshot records that snap is now the most recent snapshot.
+func (r *Replica) noteSnapshot(snap raft.Snapshot) {
+	r.lastSnapIndex = snap.Metadata.Index
+	r.lastSnapBytes = len(snap.Data)
+	r.logBytes = 0
+}
+
+// installSnapshot replaces this replica's state machine and Raft log with the
+// leader's snapshot in one atomic batch, so there is no intermediate state for a
+// crash to expose.
 func (r *Replica) installSnapshot(snap raft.Snapshot) error {
 	eng := r.batch.Engine()
+	b := eng.NewBatch()
+	if err := stageClearStateMachine(eng, b); err != nil {
+		return fmt.Errorf("clear: %w", err)
+	}
+	if err := stageEngineSnapshot(b, snap.Data); err != nil {
+		return err
+	}
+	if err := r.storage.InstallSnapshot(b, snap); err != nil {
+		return err
+	}
+	r.noteSnapshot(snap)
 
-	if err := clearStateMachine(eng); err != nil {
-		return fmt.Errorf("wipe: %w", err)
+	// The snapshot skips over individual entries, so whether a command we
+	// proposed at one of these indexes was committed can no longer be known.
+	for index, p := range r.pending {
+		if index <= snap.Metadata.Index {
+			p.doneCh <- ErrAmbiguous
+			delete(r.pending, index)
+		}
 	}
-	if err := applyEngineSnapshot(eng, snap.Data); err != nil {
-		return fmt.Errorf("apply: %w", err)
-	}
-	if err := r.storage.SaveApplied(snap.Metadata.Index); err != nil {
-		return fmt.Errorf("save applied: %w", err)
-	}
-	if err := r.storage.SaveSnapshot(snap); err != nil {
-		return fmt.Errorf("save snapshot: %w", err)
-	}
-	if err := r.storage.Compact(snap.Metadata.Index); err != nil {
-		return fmt.Errorf("compact: %w", err)
-	}
-	r.lastSnapIndex = snap.Metadata.Index
 	return nil
 }
 
@@ -381,13 +499,13 @@ func (r *Replica) CreateSnapshot() (raft.SnapshotMetadata, error) {
 	select {
 	case r.snapc <- snapshotRequest{respC: respC}:
 	case <-r.stopc:
-		return raft.SnapshotMetadata{}, errors.New("replica stopped")
+		return raft.SnapshotMetadata{}, errStopped
 	}
 	select {
 	case resp := <-respC:
 		return resp.meta, resp.err
 	case <-r.stopc:
-		return raft.SnapshotMetadata{}, errors.New("replica stopped")
+		return raft.SnapshotMetadata{}, errStopped
 	}
 }
 
@@ -440,7 +558,7 @@ func (r *Replica) createSnapshotOnLoop() (raft.SnapshotMetadata, error) {
 	if err := r.storage.SaveSnapshot(snap); err != nil {
 		return raft.SnapshotMetadata{}, fmt.Errorf("snapshot: save: %w", err)
 	}
-	r.lastSnapIndex = appliedIndex
+	r.noteSnapshot(snap)
 	// Truncate only up to the safe point, not blindly to appliedIndex. If a
 	// follower still needs entries at or below appliedIndex and has not yet
 	// received a snapshot, CompactableIndex caps truncation at its match so it
@@ -453,49 +571,68 @@ func (r *Replica) createSnapshotOnLoop() (raft.SnapshotMetadata, error) {
 	return snap.Metadata, nil
 }
 
-// applyEntry applies one committed entry to the state machine.
+// applyEntry applies one committed entry to the state machine and answers its
+// proposer, if that is us.
 //
-// An apply failure here is a divergence risk, not a client-level error: every
-// replica applies the same committed entry, so a deterministic failure leaves
-// this replica's state machine behind the others with nothing to notice it. On
-// a follower there is no waiting proposer to receive the error at all, which is
-// why the failure is also logged loudly rather than only returned.
-func (r *Replica) applyEntry(entry raft.Entry) {
-	var applyErr error
+// The command's writes and the applied index are committed in one batch. That
+// makes a command atomic (one that fails halfway leaves nothing behind), means a
+// crash can neither skip nor repeat an entry, and costs a single fsync however
+// many keys the command touches. The last point matters for more than speed:
+// this runs on the Ready loop, and while it waits for the disk the leader sends
+// no heartbeats.
+//
+// The returned error means the batch could not be written. A command that is
+// itself invalid is reported to the proposer instead, because every replica
+// reaches the same verdict.
+func (r *Replica) applyEntry(entry raft.Entry) error {
+	eng := r.batch.Engine()
+	b := eng.NewBatch()
+	var result error
 	if len(entry.Data) > 0 {
-		var req pb.BatchRequest
-		if err := proto.Unmarshal(entry.Data, &req); err != nil {
-			// Apply-machinery failure: this replica cannot apply an entry its
-			// peers will apply. That is divergence, so it is counted.
-			r.applyErrs.Add(1)
-			log.Printf("replica %d: APPLY FAILED (state machine may have diverged): unmarshal entry %d: %v",
-				r.id, entry.Index, err)
-			applyErr = err
-		} else {
-			// BatchHandler.Batch reports per-request failures in resp.Error and
-			// returns a nil error, so checking only the error return misses
-			// every request-level apply failure.
-			resp, err := r.batch.Batch(context.Background(), &req)
-			switch {
-			case err != nil:
-				// Engine/machinery failure — divergence.
-				r.applyErrs.Add(1)
-				log.Printf("replica %d: APPLY FAILED (state machine may have diverged): entry %d: %v",
-					r.id, entry.Index, err)
-				applyErr = err
-			case resp != nil && resp.Error != nil:
-				// Deterministic request-level failure. Every replica reaches the
-				// same outcome, so this is a client error, not divergence: report
-				// it to the proposer but do not count or log it as divergence.
-				applyErr = &RequestError{Message: resp.Error.Message}
-			}
+		buf := lsm.NewWriteBuffer(eng)
+		if result = r.evaluate(entry, buf); result == nil {
+			buf.StageInto(b)
 		}
 	}
-	// Signal pending proposal if one exists for this index.
-	r.mu.Lock()
-	if ch, ok := r.pending[entry.Index]; ok {
-		ch <- applyErr
+	raft.StageApplied(b, entry.Index)
+	if err := b.Commit(); err != nil {
+		return err
+	}
+	r.logBytes += len(entry.Data)
+
+	if p, ok := r.pending[entry.Index]; ok {
+		if p.term != entry.Term {
+			result = ErrNotLeader // a later leader's entry took our slot
+		}
+		p.doneCh <- result
 		delete(r.pending, entry.Index)
 	}
-	r.mu.Unlock()
+	return nil
+}
+
+// evaluate runs the command in entry against eng.
+func (r *Replica) evaluate(entry raft.Entry, eng storage.Engine) error {
+	var req pb.BatchRequest
+	if err := proto.Unmarshal(entry.Data, &req); err != nil {
+		return r.applyFailed(entry, err)
+	}
+	r.batch.observe(&req)
+	resp, err := NewBatchHandler(eng, r.batch.clock).Batch(context.Background(), &req)
+	if err != nil {
+		return r.applyFailed(entry, err)
+	}
+	if resp.Error != nil {
+		return &RequestError{Message: resp.Error.Message}
+	}
+	return nil
+}
+
+// applyFailed counts and logs a failure of the apply machinery, as opposed to a
+// rejected request. Its peers may have applied the entry, so this replica may
+// now differ from them; on a follower nobody is waiting for the error, which is
+// why it is logged loudly.
+func (r *Replica) applyFailed(entry raft.Entry, err error) error {
+	r.applyErrs.Add(1)
+	log.Printf("replica %d: APPLY FAILED (state machine may have diverged): entry %d: %v", r.id, entry.Index, err)
+	return err
 }

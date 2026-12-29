@@ -16,7 +16,7 @@ func raftMessageToProto(m raft.Message) *pb.RaftMessage {
 		From: m.From, To: m.To, Term: m.Term,
 		LogTerm: m.LogTerm, Index: m.Index, Commit: m.Commit,
 		Type: uint32(m.Type), Reject: m.Reject, RejectHint: m.RejectHint,
-		Entries: entries,
+		Entries: entries, ReadSeq: m.ReadSeq,
 	}
 	if !m.Snapshot.IsEmpty() {
 		pm.Snapshot = &pb.RaftSnapshot{
@@ -39,7 +39,7 @@ func protoToRaftMessage(m *pb.RaftMessage) raft.Message {
 		From: m.From, To: m.To, Term: m.Term,
 		LogTerm: m.LogTerm, Index: m.Index, Commit: m.Commit,
 		Type: raft.MessageType(m.Type), Reject: m.Reject, RejectHint: m.RejectHint,
-		Entries: entries,
+		Entries: entries, ReadSeq: m.ReadSeq,
 	}
 	if m.Snapshot != nil && m.Snapshot.Metadata != nil {
 		rm.Snapshot = raft.Snapshot{

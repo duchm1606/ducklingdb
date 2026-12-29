@@ -1,20 +1,23 @@
 package raft
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 
+	"github.com/duchm1606/ducklingdb/internal/keys"
 	"github.com/duchm1606/ducklingdb/internal/storage"
 )
 
 var (
-	keyRaftHardState    = []byte("\x00raft/hardstate")
-	keyRaftApplied      = []byte("\x00raft/applied")
-	keyRaftLogPrefix    = []byte("\x00raft/log/")
-	keyRaftSnapshotMeta = []byte("\x00raft/snapshot/meta")
-	keyRaftSnapshotData = []byte("\x00raft/snapshot/data")
+	keyRaftHardState    = keys.Local("raft/hardstate")
+	keyRaftApplied      = keys.Local("raft/applied")
+	keyRaftLogPrefix    = keys.Local("raft/log/")
+	keyRaftSnapshotMeta = keys.Local("raft/snapshot/meta")
+	keyRaftSnapshotData = keys.Local("raft/snapshot/data")
 )
 
 // snapshotMetaJSON is the persisted form of SnapshotMetadata.
@@ -181,9 +184,17 @@ func (s *LSMLogStorage) Entries(lo, hi uint64) ([]Entry, error) {
 }
 
 func (s *LSMLogStorage) SaveApplied(index uint64) error {
-	buf := make([]byte, 8)
-	binary.BigEndian.PutUint64(buf, index)
-	return s.eng.Put(keyRaftApplied, buf)
+	return s.eng.Put(keyRaftApplied, encodeIndex(index))
+}
+
+// StageApplied records index as applied in the batch that carries the effects of
+// applying it, so the two can never disagree after a crash.
+func StageApplied(b storage.Batch, index uint64) {
+	b.Put(keyRaftApplied, encodeIndex(index))
+}
+
+func encodeIndex(index uint64) []byte {
+	return binary.BigEndian.AppendUint64(nil, index)
 }
 
 func (s *LSMLogStorage) LoadApplied() (uint64, error) {
@@ -200,21 +211,36 @@ func (s *LSMLogStorage) LoadApplied() (uint64, error) {
 	return binary.BigEndian.Uint64(data), nil
 }
 
+// AppendEntries writes entries and makes the last of them the end of the log.
+//
+// Anything previously stored above that index is a suffix a new leader has
+// overwritten. It is deleted in the same batch: left behind, it would come back
+// as live log the next time LastIndex is read.
 func (s *LSMLogStorage) AppendEntries(entries []Entry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	oldLast, err := s.LastIndex()
+	if err != nil {
+		return err
+	}
+	b := s.eng.NewBatch()
 	for _, e := range entries {
 		data, err := json.Marshal(e)
 		if err != nil {
 			return err
 		}
-		if err := s.eng.Put(raftLogKey(e.Index), data); err != nil {
-			// The cache can no longer be trusted: some entries may have landed.
-			s.lastIdxValid = false
-			return err
-		}
-		if s.lastIdxValid && e.Index > s.lastIdx {
-			s.lastIdx = e.Index
-		}
+		b.Put(raftLogKey(e.Index), data)
 	}
+	last := entries[len(entries)-1].Index
+	for i := last + 1; i <= oldLast; i++ {
+		b.Delete(raftLogKey(i))
+	}
+	if err := b.Commit(); err != nil {
+		s.lastIdxValid = false
+		return err
+	}
+	s.lastIdx, s.lastIdxValid = last, true
 	return nil
 }
 
@@ -256,31 +282,59 @@ func (s *LSMLogStorage) Snapshot() (Snapshot, error) {
 	return Snapshot{Metadata: meta, Data: data}, nil
 }
 
-// SaveSnapshot persists snap atomically from the caller's perspective.
-//
-// Write order: data first, then metadata. The metadata key is the
-// "snapshot exists" signal — a crash between the two writes leaves the
-// data orphaned (harmless; will be overwritten on the next save) but no
-// reader sees a metadata entry pointing at missing data.
+// SaveSnapshot persists a snapshot this node took of its own state machine. The
+// log above snap.Metadata.Index stays valid.
 func (s *LSMLogStorage) SaveSnapshot(snap Snapshot) error {
-	if snap.IsEmpty() {
-		return fmt.Errorf("raft: cannot save empty snapshot")
-	}
-	if err := s.eng.Put(keyRaftSnapshotData, snap.Data); err != nil {
-		return fmt.Errorf("raft: write snapshot data: %w", err)
-	}
-	metaBytes, err := json.Marshal(snapshotMetaJSON{
-		Index: snap.Metadata.Index,
-		Term:  snap.Metadata.Term,
-	})
-	if err != nil {
+	b := s.eng.NewBatch()
+	if err := stageSnapshotRecord(b, snap); err != nil {
 		return err
-	}
-	if err := s.eng.Put(keyRaftSnapshotMeta, metaBytes); err != nil {
-		return fmt.Errorf("raft: write snapshot meta: %w", err)
 	}
 	// A snapshot anchor can raise LastIndex past any live log key.
 	s.lastIdxValid = false
+	if err := b.Commit(); err != nil {
+		return fmt.Errorf("raft: write snapshot: %w", err)
+	}
+	return nil
+}
+
+// InstallSnapshot makes a snapshot received from the leader this node's entire
+// Raft state: the snapshot record, the applied index, and an empty log. It
+// commits b, in which the caller has already staged the matching state machine
+// contents, so a crash leaves either the old state or the new one and never a
+// state machine that disagrees with its log.
+//
+// The whole log goes, not just the part the snapshot covers. RaftLog.restore
+// only asks for an install when the local log does not match the leader's at the
+// snapshot index, which means anything above that index diverges too.
+func (s *LSMLogStorage) InstallSnapshot(b storage.Batch, snap Snapshot) error {
+	if err := stageSnapshotRecord(b, snap); err != nil {
+		return err
+	}
+	StageApplied(b, snap.Metadata.Index)
+	logKeys, err := s.logKeysThrough(math.MaxUint64)
+	if err != nil {
+		return err
+	}
+	for _, k := range logKeys {
+		b.Delete(k)
+	}
+	s.lastIdxValid = false
+	if err := b.Commit(); err != nil {
+		return fmt.Errorf("raft: install snapshot: %w", err)
+	}
+	return nil
+}
+
+func stageSnapshotRecord(b storage.Batch, snap Snapshot) error {
+	if snap.IsEmpty() {
+		return errors.New("raft: cannot save empty snapshot")
+	}
+	meta, err := json.Marshal(snapshotMetaJSON{Index: snap.Metadata.Index, Term: snap.Metadata.Term})
+	if err != nil {
+		return err
+	}
+	b.Put(keyRaftSnapshotData, snap.Data)
+	b.Put(keyRaftSnapshotMeta, meta)
 	return nil
 }
 
@@ -294,15 +348,35 @@ func (s *LSMLogStorage) Compact(compactIndex uint64) error {
 	if compactIndex == 0 {
 		return nil
 	}
-	// Compaction removes log keys, so the cached maximum may no longer exist.
-	s.lastIdxValid = false
-	iter, err := s.eng.NewIterator()
+	toDelete, err := s.logKeysThrough(compactIndex)
 	if err != nil {
 		return err
 	}
+	if len(toDelete) == 0 {
+		return nil
+	}
+	// Compaction removes log keys, so the cached maximum may no longer exist.
+	s.lastIdxValid = false
+	b := s.eng.NewBatch()
+	for _, k := range toDelete {
+		b.Delete(k)
+	}
+	if err := b.Commit(); err != nil {
+		return fmt.Errorf("raft: compact to %d: %w", compactIndex, err)
+	}
+	return nil
+}
+
+// logKeysThrough returns the engine keys of every stored log entry with an
+// index ≤ last.
+func (s *LSMLogStorage) logKeysThrough(last uint64) ([][]byte, error) {
+	iter, err := s.eng.NewIterator()
+	if err != nil {
+		return nil, err
+	}
 	defer iter.Close()
 
-	var toDelete [][]byte
+	var found [][]byte
 	for iter.Seek(keyRaftLogPrefix); iter.Valid(); iter.Next() {
 		k := iter.Key()
 		if len(k) < len(keyRaftLogPrefix)+8 ||
@@ -310,18 +384,11 @@ func (s *LSMLogStorage) Compact(compactIndex uint64) error {
 			break
 		}
 		idx := binary.BigEndian.Uint64(k[len(keyRaftLogPrefix):])
-		if idx > compactIndex {
+		if idx > last {
 			break
 		}
-		// Copy the key — the iterator may reuse the slice on Next.
-		kc := make([]byte, len(k))
-		copy(kc, k)
-		toDelete = append(toDelete, kc)
+		// The iterator may reuse the slice on Next.
+		found = append(found, bytes.Clone(k))
 	}
-	for _, k := range toDelete {
-		if err := s.eng.Delete(k); err != nil {
-			return fmt.Errorf("raft: compact delete %x: %w", k, err)
-		}
-	}
-	return nil
+	return found, nil
 }

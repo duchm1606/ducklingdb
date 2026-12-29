@@ -21,6 +21,16 @@ func NewBatchHandler(engine storage.Engine, clock *hlc.Clock) *BatchHandler {
 
 func (bh *BatchHandler) Engine() storage.Engine { return bh.engine }
 
+// observe advances the local clock past a replicated command's timestamp. A
+// follower that later becomes leader must hand out timestamps above every write
+// it has applied; otherwise, with a slightly slow wall clock, it would serve
+// reads from before a write the previous leader had already acknowledged.
+func (bh *BatchHandler) observe(req *pb.BatchRequest) {
+	if ts := req.GetHeader().GetTimestamp(); ts != nil {
+		bh.clock.Update(pb.ToHLC(ts))
+	}
+}
+
 func (bh *BatchHandler) Batch(_ context.Context, req *pb.BatchRequest) (*pb.BatchResponse, error) {
 	resp := &pb.BatchResponse{}
 

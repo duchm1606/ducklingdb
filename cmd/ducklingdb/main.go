@@ -55,33 +55,8 @@ func runStart(args []string) {
 		log.Fatal("--data is required")
 	}
 
-	var joinAddrs []string
-	if *joinStr != "" {
-		for _, a := range strings.Split(*joinStr, ",") {
-			a = strings.TrimSpace(a)
-			if a == "" {
-				continue
-			}
-			if strings.HasPrefix(a, ":") {
-				a = "127.0.0.1" + a
-			}
-			joinAddrs = append(joinAddrs, a)
-		}
-	}
-
-	var peerAddrs []string
-	if *peersStr != "" {
-		for _, p := range strings.Split(*peersStr, ",") {
-			p = strings.TrimSpace(p)
-			if p == "" {
-				continue
-			}
-			if strings.HasPrefix(p, ":") {
-				p = "127.0.0.1" + p
-			}
-			peerAddrs = append(peerAddrs, p)
-		}
-	}
+	joinAddrs := parseAddrs(*joinStr)
+	peerAddrs := parseAddrs(*peersStr)
 
 	n, err := server.NewNode(server.NodeConfig{
 		Addr:      *addr,
@@ -143,6 +118,22 @@ func runStart(args []string) {
 	log.Printf("node %d stopped", n.NodeID())
 }
 
+// parseAddrs splits a comma-separated address list. ":26257" means localhost.
+func parseAddrs(list string) []string {
+	var addrs []string
+	for _, a := range strings.Split(list, ",") {
+		a = strings.TrimSpace(a)
+		if a == "" {
+			continue
+		}
+		if strings.HasPrefix(a, ":") {
+			a = "127.0.0.1" + a
+		}
+		addrs = append(addrs, a)
+	}
+	return addrs
+}
+
 // ── status ───────────────────────────────────────────────────────────────────
 
 func runStatus(args []string) {
@@ -182,7 +173,7 @@ func runStatus(args []string) {
 func runRepl(args []string) {
 	fs := flag.NewFlagSet("repl", flag.ExitOnError)
 	dataDir := fs.String("data", "", "data directory (local engine mode)")
-	addr := fs.String("addr", "", "node address to connect to via gRPC (remote mode)")
+	addr := fs.String("addr", "", "comma-separated node addresses to connect to via gRPC (remote mode)")
 	fs.Parse(args)
 
 	if *addr != "" {
@@ -231,16 +222,17 @@ func runRepl(args []string) {
 	}
 }
 
-func runReplRemote(addr string) {
-	if strings.HasPrefix(addr, ":") {
-		addr = "127.0.0.1" + addr
+func runReplRemote(addrList string) {
+	addrs := parseAddrs(addrList)
+	if len(addrs) == 0 {
+		log.Fatal("--addr is empty")
 	}
-	// Use the redirect-following client: if addr is a follower, ExecSQL is
+	// Use the redirect-following client: if the node is a follower, ExecSQL is
 	// transparently retried against the leader named in its NotLeaderError.
-	cli := client.New(addr)
+	cli := client.New(addrs...)
 	defer cli.Close()
 
-	fmt.Printf("Connected to %s\n", addr)
+	fmt.Printf("Connected to %s\n", strings.Join(addrs, ", "))
 	scanner := bufio.NewScanner(os.Stdin)
 	for {
 		fmt.Fprint(os.Stdout, "duck> ")

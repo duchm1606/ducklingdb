@@ -33,19 +33,33 @@ func newTestEngine(t *testing.T) *lsm.LSMEngine {
 	return eng
 }
 
+// commitStaged runs stage against a batch and commits it.
+func commitStaged(eng storage.Engine, stage func(storage.Batch) error) error {
+	b := eng.NewBatch()
+	if err := stage(b); err != nil {
+		return err
+	}
+	return b.Commit()
+}
+
+// applySnapshotData writes a serialized snapshot into eng.
+func applySnapshotData(eng storage.Engine, data []byte) error {
+	return commitStaged(eng, func(b storage.Batch) error { return stageEngineSnapshot(b, data) })
+}
+
 func TestSerializeEngineStateExcludesRaftKeys(t *testing.T) {
 	eng := newTestEngine(t)
-	// Write a mix of user keys and \x00raft/ keys.
+	// Write a mix of user keys and \x00local/raft/ keys.
 	if err := eng.Put([]byte("user-a"), []byte("alpha")); err != nil {
 		t.Fatal(err)
 	}
 	if err := eng.Put([]byte("user-b"), []byte("beta")); err != nil {
 		t.Fatal(err)
 	}
-	if err := eng.Put([]byte("\x00raft/hardstate"), []byte("internal")); err != nil {
+	if err := eng.Put([]byte("\x00local/raft/hardstate"), []byte("internal")); err != nil {
 		t.Fatal(err)
 	}
-	if err := eng.Put([]byte("\x00raft/log/something"), []byte("logentry")); err != nil {
+	if err := eng.Put([]byte("\x00local/raft/log/something"), []byte("logentry")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -56,7 +70,7 @@ func TestSerializeEngineStateExcludesRaftKeys(t *testing.T) {
 
 	// Apply to a fresh engine and verify only user keys arrived.
 	dst := newTestEngine(t)
-	if err := applyEngineSnapshot(dst, data); err != nil {
+	if err := applySnapshotData(dst, data); err != nil {
 		t.Fatal(err)
 	}
 
@@ -72,7 +86,7 @@ func TestSerializeEngineStateExcludesRaftKeys(t *testing.T) {
 		}
 	}
 	// Raft keys absent.
-	for _, k := range []string{"\x00raft/hardstate", "\x00raft/log/something"} {
+	for _, k := range []string{"\x00local/raft/hardstate", "\x00local/raft/log/something"} {
 		_, err := dst.Get([]byte(k))
 		if err == nil {
 			t.Errorf("raft key %q should not be in snapshot", k)
@@ -84,9 +98,9 @@ func TestClearStateMachineLeavesRaftKeys(t *testing.T) {
 	eng := newTestEngine(t)
 	eng.Put([]byte("user-a"), []byte("alpha"))
 	eng.Put([]byte("user-b"), []byte("beta"))
-	eng.Put([]byte("\x00raft/hardstate"), []byte("internal"))
+	eng.Put([]byte("\x00local/raft/hardstate"), []byte("internal"))
 
-	if err := clearStateMachine(eng); err != nil {
+	if err := commitStaged(eng, func(b storage.Batch) error { return stageClearStateMachine(eng, b) }); err != nil {
 		t.Fatal(err)
 	}
 	for _, k := range []string{"user-a", "user-b"} {
@@ -94,7 +108,7 @@ func TestClearStateMachineLeavesRaftKeys(t *testing.T) {
 			t.Errorf("user key %q should have been cleared", k)
 		}
 	}
-	got, err := eng.Get([]byte("\x00raft/hardstate"))
+	got, err := eng.Get([]byte("\x00local/raft/hardstate"))
 	if err != nil {
 		t.Fatalf("raft key should remain: %v", err)
 	}
@@ -117,9 +131,9 @@ func TestApplyEngineSnapshotOverwritesExisting(t *testing.T) {
 	dst.Put([]byte("k1"), []byte("old-value"))
 	dst.Put([]byte("k2"), []byte("orphan"))
 
-	// applyEngineSnapshot overwrites k1 but does not delete k2.
-	// (Production code wraps this with clearStateMachine first.)
-	if err := applyEngineSnapshot(dst, data); err != nil {
+	// Staging a snapshot overwrites k1 but does not delete k2.
+	// (installSnapshot stages stageClearStateMachine first.)
+	if err := applySnapshotData(dst, data); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := dst.Get([]byte("k1"))
@@ -129,7 +143,7 @@ func TestApplyEngineSnapshotOverwritesExisting(t *testing.T) {
 	// k2 still there (this confirms apply does NOT wipe — caller is responsible).
 	got, _ = dst.Get([]byte("k2"))
 	if !bytes.Equal(got, []byte("orphan")) {
-		t.Errorf("k2 should still be present pre-clearStateMachine: got %q", got)
+		t.Errorf("k2 should still be present before the state machine is cleared: got %q", got)
 	}
 }
 
@@ -338,7 +352,7 @@ func TestCreateSnapshotRoutesThroughReadyLoop(t *testing.T) {
 func keysInSnapshot(t *testing.T, data []byte) []string {
 	t.Helper()
 	scratch := newTestEngine(t)
-	if err := applyEngineSnapshot(scratch, data); err != nil {
+	if err := applySnapshotData(scratch, data); err != nil {
 		t.Fatalf("apply snapshot to scratch engine: %v", err)
 	}
 	iter, err := scratch.NewIterator()
@@ -439,7 +453,7 @@ func TestCreateSnapshotPersistsAndCompacts(t *testing.T) {
 	}
 	// Verify snapshot's data contains the user key.
 	dst := newTestEngine(t)
-	if err := applyEngineSnapshot(dst, got.Data); err != nil {
+	if err := applySnapshotData(dst, got.Data); err != nil {
 		t.Fatal(err)
 	}
 	v, err := dst.Get([]byte("user-k"))
@@ -457,4 +471,4 @@ func TestCreateSnapshotPersistsAndCompacts(t *testing.T) {
 }
 
 // compile-time check: clearStateMachine is correctly typed
-var _ = func(eng storage.Engine) { _ = clearStateMachine(eng) }
+var _ = func(eng storage.Engine) { _ = commitStaged(eng, func(b storage.Batch) error { return stageClearStateMachine(eng, b) }) }

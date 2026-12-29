@@ -46,6 +46,9 @@ func (nt *testNetwork) deliverReady(id uint64) {
 	if len(rd.Entries) > 0 {
 		nt.storage[id].AppendEntries(rd.Entries)
 	}
+	if !IsEmptyHardState(rd.HardState) {
+		nt.storage[id].SaveHardState(rd.HardState)
+	}
 	n.Advance(rd)
 	for _, msg := range rd.Messages {
 		// Drop any message that would have to cross a partition boundary.

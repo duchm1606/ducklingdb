@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/duchm1606/ducklingdb/internal/gossip"
+	"github.com/duchm1606/ducklingdb/internal/keys"
 	"github.com/duchm1606/ducklingdb/internal/storage"
 	"github.com/duchm1606/ducklingdb/internal/util/hlc"
 	"github.com/duchm1606/ducklingdb/internal/util/stop"
@@ -176,7 +177,7 @@ func (nl *NodeLiveness) onLivenessGossip(_ string, val []byte) {
 
 // livenessKey returns the raw engine key for nodeID's liveness record.
 func livenessKey(nodeID int32) []byte {
-	return []byte(fmt.Sprintf("\x00liveness-%d", nodeID))
+	return keys.Local(fmt.Sprintf("liveness/%d", nodeID))
 }
 
 func (nl *NodeLiveness) writeToEngine(l Liveness) error {

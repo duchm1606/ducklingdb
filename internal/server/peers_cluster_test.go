@@ -2,6 +2,7 @@ package server
 
 import (
 	"net"
+	"slices"
 	"testing"
 	"time"
 )
@@ -30,41 +31,67 @@ func freeAddr(t *testing.T) string {
 	return l.Addr().String()
 }
 
-// startPeersCluster starts n nodes (NodeIDs 1..n) wired into one replicated Raft
-// group via Peers, over real gRPC. Node 1 is the gossip bootstrap; the rest join
-// through it. All nodes are stopped on cleanup.
-func startPeersCluster(t *testing.T, n int) []*Node {
+// testCluster is a group of nodes wired into one replicated Raft group over real
+// gRPC, whose members can be stopped and restarted on the same address and data
+// directory. Nodes get their identity through bootstrap and join exactly as in
+// production; setting NodeConfig.NodeID would bypass that code.
+type testCluster struct {
+	t     *testing.T
+	addrs []string
+	dirs  []string
+	nodes []*Node // nil while stopped
+}
+
+func newTestCluster(t *testing.T, n int) *testCluster {
 	t.Helper()
-	addrs := make([]string, n)
-	for i := range addrs {
-		addrs[i] = freeAddr(t)
-	}
-	nodes := make([]*Node, n)
-	for i := 0; i < n; i++ {
-		cfg := NodeConfig{
-			Addr:    addrs[i],
-			DataDir: t.TempDir(),
-			NodeID:  NodeID(i + 1),
-			Peers:   addrs,
-		}
-		if i > 0 {
-			cfg.JoinAddrs = []string{addrs[0]}
-		}
-		node, err := NewNode(cfg)
-		if err != nil {
-			t.Fatalf("NewNode %d: %v", i+1, err)
-		}
-		nodes[i] = node
-	}
-	for _, node := range nodes {
-		node.Start()
+	c := &testCluster{t: t, nodes: make([]*Node, n)}
+	for range n {
+		c.addrs = append(c.addrs, freeAddr(t))
+		c.dirs = append(c.dirs, t.TempDir())
 	}
 	t.Cleanup(func() {
-		for _, node := range nodes {
-			node.Stop()
+		for i := range c.nodes {
+			c.stop(i)
 		}
 	})
-	return nodes
+	for i := range n {
+		c.start(i)
+	}
+	return c
+}
+
+func (c *testCluster) start(i int) {
+	c.t.Helper()
+	cfg := NodeConfig{Addr: c.addrs[i], DataDir: c.dirs[i], Peers: c.addrs}
+	if i > 0 {
+		cfg.JoinAddrs = []string{c.addrs[0]}
+	}
+	node, err := NewNode(cfg)
+	if err != nil {
+		c.t.Fatalf("start node at index %d: %v", i, err)
+	}
+	node.Start()
+	c.nodes[i] = node
+}
+
+func (c *testCluster) stop(i int) {
+	if c.nodes[i] != nil {
+		c.nodes[i].Stop()
+		c.nodes[i] = nil
+	}
+}
+
+func (c *testCluster) running() []*Node {
+	return slices.DeleteFunc(slices.Clone(c.nodes), func(n *Node) bool { return n == nil })
+}
+
+func (c *testCluster) indexOf(n *Node) int { return slices.Index(c.nodes, n) }
+
+// startPeersCluster starts n nodes (NodeIDs 1..n) in one replicated Raft group.
+// All nodes are stopped on cleanup.
+func startPeersCluster(t *testing.T, n int) []*Node {
+	t.Helper()
+	return newTestCluster(t, n).nodes
 }
 
 // waitForClusterLeader blocks until every node has an initialised replica AND

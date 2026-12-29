@@ -1,7 +1,17 @@
 package raft
 
 import (
+	"errors"
 	"math/rand"
+)
+
+var (
+	// ErrNotLeader is returned by operations only the leader can perform.
+	ErrNotLeader = errors.New("not the leader")
+	// ErrLeaderNotReady means this node won its election but has not yet
+	// committed an entry in its own term, so it cannot tell which earlier
+	// entries are committed. The condition clears by itself.
+	ErrLeaderNotReady = errors.New("leader has not committed in its term yet")
 )
 
 const (
@@ -58,6 +68,14 @@ type RawNode struct {
 	electionElapsed  int
 	heartbeatElapsed int
 	electionTimeout  int // randomized [min, max)
+
+	// ReadIndex bookkeeping (leader only, except readSeq). readAcked records the
+	// newest ReadSeq each peer has echoed: acknowledging one heartbeat vouches
+	// for our leadership at every read requested before it.
+	readSeq      uint64
+	readAcked    map[uint64]uint64
+	pendingReads []ReadState
+	readStates   []ReadState // confirmed; drained by Ready()
 
 	msgs     []Message  // outbound; drained by Ready()
 	prevSoft *SoftState // detect state changes for SoftState in Ready
@@ -165,10 +183,11 @@ func (rn *RawNode) bcastHeartbeat() {
 			commit = m
 		}
 		rn.send(Message{
-			Type:   MsgHeartbeat,
-			To:     id,
-			Term:   rn.term,
-			Commit: commit,
+			Type:    MsgHeartbeat,
+			To:      id,
+			Term:    rn.term,
+			Commit:  commit,
+			ReadSeq: rn.readSeq,
 		})
 	}
 }
@@ -249,16 +268,23 @@ func (rn *RawNode) sendAppend(to uint64) {
 	})
 }
 
-// becomeFollower transitions to Follower state.
+// becomeFollower transitions to Follower state. The vote is cleared only when
+// the term changes: a node votes once per term, and that has to hold after it
+// hears from the winner and across a restart.
 func (rn *RawNode) becomeFollower(term, lead uint64) {
 	rn.state = StateFollower
+	if term != rn.term {
+		rn.votedFor = none
+	}
 	rn.term = term
 	rn.leadID = lead
-	rn.votedFor = none
 	rn.votes = nil
 	rn.nextIndex = nil
 	rn.matchIndex = nil
 	rn.recentActive = nil
+	rn.readAcked = nil
+	rn.pendingReads = nil
+	rn.readStates = nil
 	rn.electionElapsed = 0
 	rn.electionTimeout = electionTimeoutMin + rand.Intn(electionTimeoutMax-electionTimeoutMin)
 }
@@ -297,6 +323,7 @@ func (rn *RawNode) becomeLeader() {
 	// Start the CheckQuorum window: we count ourselves active, and learn about
 	// peers as their MsgAppResp / MsgHeartbeatResp arrive.
 	rn.recentActive = map[uint64]bool{rn.id: true}
+	rn.readAcked = make(map[uint64]uint64, len(rn.peers))
 
 	lastIdx := rn.log.lastIndex()
 	rn.nextIndex = make(map[uint64]uint64, len(rn.peers))
@@ -466,6 +493,17 @@ func (rn *RawNode) Step(m Message) error {
 		}
 	}
 
+	// Responses from an earlier term answer questions we are no longer asking.
+	// Counting a late vote could elect a leader without a quorum in this term,
+	// and a late append ack may vouch for entries that were since overwritten.
+	// (Internal messages carry no term.)
+	if m.Term != 0 && m.Term < rn.term {
+		switch m.Type {
+		case MsgVoteResp, MsgPreVoteResp, MsgAppResp, MsgHeartbeatResp:
+			return nil
+		}
+	}
+
 	switch m.Type {
 	case MsgHup:
 		rn.hup()
@@ -540,25 +578,19 @@ func (rn *RawNode) Step(m Message) error {
 		// must step down (Raft §5.2 — candidate reverts when it sees a leader with
 		// term >= its own).
 		rn.becomeFollower(m.Term, m.From)
-		// Check prevLog consistency
-		if m.Index > 0 {
-			t, err := rn.log.term(m.Index)
-			if err != nil || t != m.LogTerm {
-				rn.send(Message{Type: MsgAppResp, To: m.From, Term: rn.term,
-					Reject: true, RejectHint: rn.log.lastIndex()})
-				return nil
-			}
+		if m.Index < rn.log.committed {
+			// A delayed request for a range we have already committed, which may
+			// also be compacted away. Committed entries match by definition.
+			rn.send(Message{Type: MsgAppResp, To: m.From, Term: rn.term, Index: rn.log.committed})
+			return nil
 		}
-		// Append entries, truncating conflicts
-		if len(m.Entries) > 0 {
-			rn.log.append(m.Entries...)
+		matched, ok := rn.log.maybeAppend(m.Index, m.LogTerm, m.Commit, m.Entries)
+		if !ok {
+			rn.send(Message{Type: MsgAppResp, To: m.From, Term: rn.term,
+				Reject: true, Index: m.Index, RejectHint: rn.log.lastIndex()})
+			return nil
 		}
-		// Advance commit with upper-bound guard
-		if m.Commit > rn.log.committed {
-			rn.log.commitTo(min64(m.Commit, rn.log.lastIndex()))
-		}
-		rn.send(Message{Type: MsgAppResp, To: m.From, Term: rn.term,
-			Index: rn.log.lastIndex()})
+		rn.send(Message{Type: MsgAppResp, To: m.From, Term: rn.term, Index: matched})
 
 	case MsgAppResp:
 		if rn.state != StateLeader {
@@ -566,14 +598,14 @@ func (rn *RawNode) Step(m Message) error {
 		}
 		rn.recentActive[m.From] = true
 		if m.Reject {
-			// Back up nextIndex using the hint
-			if m.RejectHint < rn.nextIndex[m.From] {
-				rn.nextIndex[m.From] = m.RejectHint + 1
-			} else {
-				if rn.nextIndex[m.From] > 1 {
-					rn.nextIndex[m.From]--
-				}
+			if m.Index <= rn.matchIndex[m.From] {
+				return nil // a late rejection the follower has since moved past
 			}
+			// m.Index is the prevLogIndex that did not match, so the next probe
+			// must start at or below it. The hint skips straight to the end of a
+			// follower log that is simply short.
+			next := min(m.Index, m.RejectHint+1)
+			rn.nextIndex[m.From] = max(next, rn.matchIndex[m.From]+1)
 			rn.sendAppend(m.From)
 		} else {
 			if m.Index > rn.matchIndex[m.From] {
@@ -585,15 +617,21 @@ func (rn *RawNode) Step(m Message) error {
 
 	case MsgHeartbeat:
 		if m.Term >= rn.term {
-			rn.electionElapsed = 0
-			rn.leadID = m.From
-			rn.log.commitTo(min64(m.Commit, rn.log.lastIndex()))
+			// Like MsgApp, this proves a leader exists for the term, so a
+			// (pre-)candidate gives up its campaign.
+			rn.becomeFollower(m.Term, m.From)
+			// Safe without a log check: the leader clamps Commit to matchIndex.
+			rn.log.commitTo(min(m.Commit, rn.log.lastIndex()))
 		}
-		rn.send(Message{Type: MsgHeartbeatResp, To: m.From, Term: rn.term})
+		rn.send(Message{Type: MsgHeartbeatResp, To: m.From, Term: rn.term, ReadSeq: m.ReadSeq})
 
 	case MsgHeartbeatResp:
 		if rn.state == StateLeader {
 			rn.recentActive[m.From] = true
+			if m.ReadSeq > rn.readAcked[m.From] {
+				rn.readAcked[m.From] = m.ReadSeq
+				rn.confirmReads()
+			}
 			// Send append if follower is behind.
 			if rn.matchIndex[m.From] < rn.log.lastIndex() {
 				rn.sendAppend(m.From)
@@ -624,14 +662,63 @@ func (rn *RawNode) Step(m Message) error {
 	return nil
 }
 
-// Propose proposes a new command to be appended to the log (leader only).
-func (rn *RawNode) Propose(data []byte) error {
-	return rn.Step(Message{
+// Propose appends a command to the leader's log and returns its position. The
+// command is committed if and only if the entry eventually committed at index
+// carries the same term; another term there means a later leader overwrote it.
+func (rn *RawNode) Propose(data []byte) (index, term uint64, err error) {
+	if rn.state != StateLeader {
+		return 0, 0, ErrNotLeader
+	}
+	if err := rn.Step(Message{
 		Type:    MsgProp,
 		From:    rn.id,
 		To:      rn.id,
 		Entries: []Entry{{Data: data}},
-	})
+	}); err != nil {
+		return 0, 0, err
+	}
+	return rn.log.lastIndex(), rn.term, nil
+}
+
+// ReadIndex starts a linearizable read (Raft §6.4). It returns a sequence number
+// that reappears in Ready.ReadStates once a quorum has confirmed this node was
+// still the leader after the call; the read may then be served as soon as the
+// state machine has applied the ReadState's Index.
+//
+// Being the leader according to local state is not enough: a partitioned leader
+// keeps believing in itself until CheckQuorum fires, while the other side may
+// already have elected a successor and accepted writes.
+//
+// Reads still pending when leadership is lost are dropped without a ReadState.
+func (rn *RawNode) ReadIndex() (uint64, error) {
+	if rn.state != StateLeader {
+		return 0, ErrNotLeader
+	}
+	if t, err := rn.log.term(rn.log.committed); err != nil || t != rn.term {
+		return 0, ErrLeaderNotReady
+	}
+	rn.readSeq++
+	rn.pendingReads = append(rn.pendingReads, ReadState{Seq: rn.readSeq, Index: rn.log.committed})
+	rn.bcastHeartbeat()
+	rn.confirmReads() // a single-node group is its own quorum
+	return rn.readSeq, nil
+}
+
+// confirmReads releases, in order, every pending read a quorum has vouched for.
+func (rn *RawNode) confirmReads() {
+	for len(rn.pendingReads) > 0 {
+		acks := 1 // ourselves
+		for _, id := range rn.peers {
+			if id != rn.id && rn.readAcked[id] >= rn.pendingReads[0].Seq {
+				acks++
+			}
+		}
+		if acks < rn.quorum() {
+			return
+		}
+		rn.readStates = append(rn.readStates, rn.pendingReads[0])
+		rn.pendingReads = rn.pendingReads[1:]
+	}
 }
 
 // Lead returns the current known leader ID (0 = unknown).
@@ -692,7 +779,7 @@ func (rn *RawNode) HasReady() bool {
 	if len(rn.log.nextEntries()) > 0 {
 		return true
 	}
-	if len(rn.msgs) > 0 {
+	if len(rn.msgs) > 0 || len(rn.readStates) > 0 {
 		return true
 	}
 	ss := rn.softState()
@@ -722,6 +809,7 @@ func (rn *RawNode) Ready() Ready {
 	rd.Entries = rn.log.unstableEntries()
 	rd.Messages = rn.msgs
 	rd.CommittedEntries = rn.log.nextEntries()
+	rd.ReadStates = rn.readStates
 
 	return rd
 }
@@ -749,13 +837,7 @@ func (rn *RawNode) Advance(rd Ready) {
 		rn.log.appliedTo(last.Index)
 	}
 	rn.msgs = nil
-}
-
-func min64(a, b uint64) uint64 {
-	if a < b {
-		return a
-	}
-	return b
+	rn.readStates = nil
 }
 
 // maybeAdvanceCommit tries to advance the commit index based on matchIndex quorum.

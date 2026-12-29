@@ -79,6 +79,7 @@ type Message struct {
 	Reject     bool
 	RejectHint uint64   // follower's last log index (fast backtrack)
 	Snapshot   Snapshot // populated for MsgSnap
+	ReadSeq    uint64   // MsgHeartbeat: latest ReadIndex request; echoed in MsgHeartbeatResp
 }
 
 // HardState is durable Raft state that must be persisted before responding to RPCs.
@@ -113,6 +114,14 @@ type Ready struct {
 	Entries          []Entry  // unstable entries to persist
 	Messages         []Message
 	CommittedEntries []Entry
+	ReadStates       []ReadState // reads whose leadership check has passed
+}
+
+// ReadState reports that the read requested as Seq may be served once the state
+// machine has applied Index. See RawNode.ReadIndex.
+type ReadState struct {
+	Seq   uint64
+	Index uint64
 }
 
 // IsEmptyHardState returns true when hs carries no information.

@@ -202,7 +202,8 @@ type RaftMessage struct {
 	Reject        bool                   `protobuf:"varint,9,opt,name=reject,proto3" json:"reject,omitempty"`
 	RejectHint    uint64                 `protobuf:"varint,10,opt,name=reject_hint,json=rejectHint,proto3" json:"reject_hint,omitempty"` // follower's last log index for fast nextIndex backtrack
 	Entries       []*RaftEntry           `protobuf:"bytes,11,rep,name=entries,proto3" json:"entries,omitempty"`
-	Snapshot      *RaftSnapshot          `protobuf:"bytes,12,opt,name=snapshot,proto3" json:"snapshot,omitempty"` // populated for MsgSnap
+	Snapshot      *RaftSnapshot          `protobuf:"bytes,12,opt,name=snapshot,proto3" json:"snapshot,omitempty"`               // populated for MsgSnap
+	ReadSeq       uint64                 `protobuf:"varint,13,opt,name=read_seq,json=readSeq,proto3" json:"read_seq,omitempty"` // ReadIndex request being confirmed (MsgHeartbeat, echoed in its response)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -321,6 +322,13 @@ func (x *RaftMessage) GetSnapshot() *RaftSnapshot {
 	return nil
 }
 
+func (x *RaftMessage) GetReadSeq() uint64 {
+	if x != nil {
+		return x.ReadSeq
+	}
+	return 0
+}
+
 // RaftMessageResponse is the empty acknowledgement from Step RPC.
 type RaftMessageResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -372,7 +380,7 @@ const file_internal_proto_raft_proto_rawDesc = "" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\"f\n" +
 	"\fRaftSnapshot\x12B\n" +
 	"\bmetadata\x18\x01 \x01(\v2&.ducklingdb.proto.RaftSnapshotMetadataR\bmetadata\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\"\xe9\x02\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\"\x84\x03\n" +
 	"\vRaftMessage\x12\x19\n" +
 	"\brange_id\x18\x01 \x01(\x04R\arangeId\x12\x12\n" +
 	"\x04from\x18\x02 \x01(\x04R\x04from\x12\x0e\n" +
@@ -387,7 +395,8 @@ const file_internal_proto_raft_proto_rawDesc = "" +
 	" \x01(\x04R\n" +
 	"rejectHint\x125\n" +
 	"\aentries\x18\v \x03(\v2\x1b.ducklingdb.proto.RaftEntryR\aentries\x12:\n" +
-	"\bsnapshot\x18\f \x01(\v2\x1e.ducklingdb.proto.RaftSnapshotR\bsnapshot\"\x15\n" +
+	"\bsnapshot\x18\f \x01(\v2\x1e.ducklingdb.proto.RaftSnapshotR\bsnapshot\x12\x19\n" +
+	"\bread_seq\x18\r \x01(\x04R\areadSeq\"\x15\n" +
 	"\x13RaftMessageResponseB0Z.github.com/duchm1606/ducklingdb/internal/protob\x06proto3"
 
 var (
