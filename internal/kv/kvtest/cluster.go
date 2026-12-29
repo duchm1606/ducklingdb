@@ -4,9 +4,13 @@
 package kvtest
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"iter"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,22 +35,26 @@ type Skew time.Duration
 func (s Skew) Now() int64 { return time.Now().Add(time.Duration(s)).UnixNano() }
 
 type Options struct {
-	Nodes        int                             // 0 stands for 1
+	Nodes        int                             // the founding members; 0 stands for 1
 	Wall         func(node int32) hlc.WallClock  // nil for the system's clock
 	Engine       func(node int32) storage.Engine // nil for an LSM engine that does not wait for the disk
 	LogRetention int                             // see kvserver.StoreConfig
 	Placement    *placement.Config               // nil if ranges are not to be looked after
+	DeadAfter    time.Duration                   // when to replace a node that cannot be reached; 0 for never moving a replica
 }
 
-// Cluster is a set of nodes with one range at first, of which all have a replica.
+// Cluster is a set of nodes with one range at first, of which all founding members have a
+// replica.
 type Cluster struct {
 	t    testing.TB
 	opts Options
 
-	mu     sync.RWMutex
-	nodes  map[int32]*Node
-	cut    map[int32]bool
-	filter func(from, to int32, m *pb.RaftMessage) bool
+	mu         sync.RWMutex
+	nodes      map[int32]*Node
+	cut        map[int32]bool
+	filter     func(from, to int32, m *pb.RaftMessage) bool
+	lastSeen   map[int32]time.Time // when a node could be reached, if anybody has asked
+	firstRange *pb.RangeDescriptor // what has been announced
 }
 
 // Node is a member of the cluster. It has another one after a restart.
@@ -72,19 +80,28 @@ func New(t testing.TB, opts Options) *Cluster {
 	if opts.Nodes == 0 {
 		opts.Nodes = 1
 	}
-	c := &Cluster{t: t, opts: opts, nodes: make(map[int32]*Node), cut: make(map[int32]bool)}
+	c := &Cluster{t: t, opts: opts, nodes: make(map[int32]*Node), cut: make(map[int32]bool), lastSeen: make(map[int32]time.Time)}
 	var ids []int32
 	for i := range opts.Nodes {
 		ids = append(ids, int32(i+1))
 	}
 	for _, id := range ids {
 		engine := c.newEngine(id)
-		if err := kvserver.Bootstrap(engine, ids); err != nil {
+		b := engine.NewBatch()
+		if err := errors.Join(kvserver.Bootstrap(b, id, ids...), b.Commit()); err != nil {
 			t.Fatal(err)
 		}
 		c.Start(id, engine)
 	}
 	return c
+}
+
+// AddNode starts another node, which has nothing yet.
+func (c *Cluster) AddNode() *Node {
+	c.t.Helper()
+	nodes := c.Nodes()
+	id := nodes[len(nodes)-1].ID + 1
+	return c.Start(id, c.newEngine(id))
 }
 
 func (c *Cluster) newEngine(id int32) storage.Engine {
@@ -134,7 +151,10 @@ func (c *Cluster) Start(id int32, engine storage.Engine) *Node {
 	var workers sync.WaitGroup
 	if c.opts.Placement != nil {
 		cfg := *c.opts.Placement
-		cfg.Store, cfg.DB, cfg.AnnounceFirst = n.Store, n.DB, func(*pb.RangeDescriptor) {}
+		cfg.Store, cfg.DB, cfg.AnnounceFirst = n.Store, n.DB, c.announceFirst
+		if c.opts.DeadAfter > 0 {
+			cfg.Nodes = c.status
+		}
 		workers.Go(func() { placement.New(cfg).Run(ctx) })
 	}
 	n.stop = sync.OnceFunc(func() {
@@ -166,11 +186,33 @@ func (c *Cluster) Node(id int32) *Node {
 
 // Nodes returns all nodes, by ID.
 func (c *Cluster) Nodes() []*Node {
-	var out []*Node
-	for i := range c.opts.Nodes {
-		out = append(out, c.Node(int32(i+1)))
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return slices.SortedFunc(maps.Values(c.nodes), func(a, b *Node) int { return cmp.Compare(a.ID, b.ID) })
+}
+
+// status takes the place of gossip.
+func (c *Cluster) status() map[int32]placement.NodeStatus {
+	out := make(map[int32]placement.NodeStatus)
+	for _, n := range c.Nodes() {
+		live := c.reachable(n)
+		c.mu.Lock()
+		if _, ok := c.lastSeen[n.ID]; live || !ok {
+			c.lastSeen[n.ID] = time.Now()
+		}
+		dead := time.Since(c.lastSeen[n.ID]) > c.opts.DeadAfter
+		c.mu.Unlock()
+		out[n.ID] = placement.NodeStatus{Live: live, Dead: dead, Leads: int(n.Store.Load().Leads)}
 	}
 	return out
+}
+
+func (c *Cluster) announceFirst(desc *pb.RangeDescriptor) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if desc.Generation > c.firstRange.GetGeneration() {
+		c.firstRange = desc
+	}
 }
 
 // Partition cuts a node off from the others.
@@ -268,30 +310,51 @@ func (c *Cluster) Split(key string, newRangeID int64) {
 	})
 }
 
-// MoveLeader makes a node lead a range, or any other than now if to is 0. It takes the
-// place of any Filter.
+// MoveLeader makes a node lead a range, or any other than now if to is 0.
 func (c *Cluster) MoveLeader(rangeID int64, to int32) {
 	c.t.Helper()
-	for {
-		old, _ := c.Leader(rangeID)
-		if old.ID == to {
-			return
-		}
-		c.Filter(func(from, to int32, m *pb.RaftMessage) bool {
-			return m.RangeId != rangeID || from != old.ID && to != old.ID
-		})
-		Eventually(c.t, "another leader", func() error {
-			if n, _ := c.FindLeader(rangeID); n == nil || n == old {
-				return errors.New("there is none")
+	if to == 0 {
+		old, r := c.Leader(rangeID)
+		for _, m := range r.Descriptor().Replicas {
+			if m.NodeId != old.ID && !m.Learner && c.reachable(c.Node(m.NodeId)) {
+				to = m.NodeId
 			}
-			return nil
-		})
-		c.Filter(nil)
-		if to == 0 {
-			return
 		}
 	}
+	Eventually(c.t, "another leader", func() error {
+		n, r := c.Leader(rangeID)
+		if n.ID == to {
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		return fmt.Errorf("node %d leads, and asking node %d to take over returned %v", n.ID, to, r.TransferLeadership(ctx, to))
+	})
 }
+
+// MoveReplica gives a range a replica on another node in exchange for one that it has.
+func (c *Cluster) MoveReplica(rangeID int64, from, to int32) {
+	c.t.Helper()
+	Eventually(c.t, fmt.Sprintf("move of range %d from node %d to node %d", rangeID, from, to), func() error {
+		n, r := c.Leader(rangeID)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		switch there := r.Descriptor().Replica(to); {
+		case there == nil:
+			return errors.Join(errUnderWay, r.AddLearner(ctx, to))
+		case there.Learner:
+			return errors.Join(errUnderWay, r.Promote(ctx, to))
+		case r.Descriptor().Replica(from) == nil:
+			return nil
+		case n.ID == from:
+			return errors.Join(errUnderWay, r.TransferLeadership(ctx, to))
+		default:
+			return errors.Join(errUnderWay, r.RemoveReplica(ctx, from))
+		}
+	})
+}
+
+var errUnderWay = errors.New("it takes more than one step")
 
 // rangeOf returns the ID of the range that holds key according to the newest descriptor.
 func (c *Cluster) rangeOf(key string) int64 {
@@ -371,7 +434,9 @@ func (p peers) Send(ctx context.Context, to int32, req *pb.BatchRequest) (*pb.Ba
 
 func (p peers) FirstRange() *pb.RangeDescriptor {
 	if r := p.from.Store.Replica(1); r != nil {
-		return r.Descriptor()
+		p.from.cluster.announceFirst(r.Descriptor())
 	}
-	return nil
+	p.from.cluster.mu.RLock()
+	defer p.from.cluster.mu.RUnlock()
+	return p.from.cluster.firstRange
 }

@@ -1,18 +1,22 @@
 package raft
 
 import (
+	"encoding/json"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/duchm1606/ducklingdb/internal/storage/lsm"
 )
 
 // testNode is a replica as a host would run it. Its state machine is the list of
-// commands it has applied.
+// commands it has applied. One made by membersCommand changes the members of the group.
 type testNode struct {
 	*RawNode
 	t       *testing.T
 	storage *LogStorage
+	founder []uint64 // the voters before any change
 	machine []string
 	// received is the state machine that comes with a MsgSnap that is being stepped.
 	received []string
@@ -20,14 +24,14 @@ type testNode struct {
 
 // newTestNode returns a node with these entries on disk. If they do not start at 1, the
 // ones before have been discarded, in the term of the first.
-func newTestNode(t *testing.T, id uint64, peers []uint64, term uint64, entries ...Entry) *testNode {
+func newTestNode(t *testing.T, id uint64, voters []uint64, term uint64, entries ...Entry) *testNode {
 	t.Helper()
 	eng, err := lsm.OpenLSM(lsm.LSMOptions{Dir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { eng.Close() })
-	n := &testNode{t: t}
+	n := &testNode{t: t, founder: voters}
 	if n.storage, err = OpenLogStorage(eng, []byte("group/")); err != nil {
 		t.Fatal(err)
 	}
@@ -43,16 +47,35 @@ func newTestNode(t *testing.T, id uint64, peers []uint64, term uint64, entries .
 	if err := b.CommitNoSync(); err != nil {
 		t.Fatal(err)
 	}
-	n.start(id, peers)
+	n.start(id)
 	return n
 }
 
-func (n *testNode) start(id uint64, peers []uint64) {
+func (n *testNode) start(id uint64) {
 	n.t.Helper()
 	var err error
-	if n.RawNode, err = NewRawNode(id, peers, n.storage); err != nil {
+	if n.RawNode, err = NewRawNode(id, membersAfter(n.founder, n.machine), n.storage); err != nil {
 		n.t.Fatal(err)
 	}
+}
+
+const membersPrefix = "members "
+
+func membersCommand(m Members) []byte {
+	data, _ := json.Marshal(m) // cannot fail
+	return append([]byte(membersPrefix), data...)
+}
+
+// membersAfter returns the members of a group that had these voters at first and has
+// executed the commands.
+func membersAfter(founder []uint64, commands []string) (m Members) {
+	for _, c := range slices.Backward(commands) {
+		if data, ok := strings.CutPrefix(c, membersPrefix); ok {
+			json.Unmarshal([]byte(data), &m)
+			return m
+		}
+	}
+	return Members{Voters: founder}
 }
 
 // restart makes the node forget everything that is not on disk.
@@ -62,7 +85,7 @@ func (n *testNode) restart() {
 	if n.storage, err = OpenLogStorage(n.storage.eng, n.storage.prefix); err != nil {
 		n.t.Fatal(err)
 	}
-	n.start(n.id, n.peers)
+	n.start(n.id)
 }
 
 // process does what Ready asks for, except for sending messages.
@@ -91,6 +114,9 @@ func (n *testNode) process() Ready {
 		n.t.Fatal(err)
 	}
 	n.Advance(rd)
+	if now := membersAfter(n.founder, n.machine); !reflect.DeepEqual(now, n.members) {
+		n.SetMembers(now)
+	}
 	return rd
 }
 

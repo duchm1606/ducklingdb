@@ -72,24 +72,20 @@ func NewStore(cfg StoreConfig) *Store {
 // system forever.
 const firstRange = 1
 
-// Bootstrap creates the first range. All of its members have to do so with the same list
-// of nodes, before Start.
-func Bootstrap(engine storage.Engine, nodes []int32) error {
+// Bootstrap adds to b what makes a node a founding member of the first range. All of them
+// have to do so with the same list of nodes, before Start.
+func Bootstrap(b storage.Batch, self int32, nodes ...int32) error {
 	desc := &pb.RangeDescriptor{RangeId: firstRange, Generation: 1, NextReplicaId: 1}
 	for _, node := range nodes {
 		desc.Replicas = append(desc.Replicas, &pb.ReplicaDescriptor{NodeId: node, ReplicaId: desc.NextReplicaId})
 		desc.NextReplicaId++
 	}
-	b := engine.NewBatch()
-	if err := stageNewRange(b, desc); err != nil {
-		return err
-	}
-	return b.Commit()
+	return stageNewRange(b, desc, self)
 }
 
-// StoredRanges returns the descriptors of all ranges with a replica in engine.
-func StoredRanges(engine storage.Engine) ([]*pb.RangeDescriptor, error) {
-	it, err := engine.NewIterator()
+// storedRanges returns the descriptors of all ranges with a replica in the engine.
+func (s *Store) storedRanges() ([]*pb.RangeDescriptor, error) {
+	it, err := s.Engine.NewIterator()
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +96,7 @@ func StoredRanges(engine storage.Engine) ([]*pb.RangeDescriptor, error) {
 		if id, ok = keys.LocalRangeID(it.Key()); !ok {
 			break
 		}
-		desc, err := loadDescriptor(engine, id)
+		desc, err := loadDescriptor(s.Engine, id)
 		if err != nil {
 			return nil, err
 		}
@@ -113,14 +109,18 @@ func StoredRanges(engine storage.Engine) ([]*pb.RangeDescriptor, error) {
 
 // Start brings up all replicas that the engine has.
 func (s *Store) Start() error {
-	stored, err := StoredRanges(s.Engine)
+	stored, err := s.storedRanges()
 	if err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, desc := range stored {
-		r, err := newReplica(s, desc)
+		id, err := loadReplicaID(s.Engine, desc.RangeId)
+		if err != nil {
+			return err
+		}
+		r, err := newReplica(s, desc, id)
 		if err != nil {
 			return fmt.Errorf("range %d: %w", desc.RangeId, err)
 		}
@@ -154,6 +154,18 @@ func (s *Store) Replicas() []*Replica {
 	out := make([]*Replica, 0, len(s.replicas))
 	for _, r := range s.replicas {
 		out = append(out, r)
+	}
+	return out
+}
+
+// Load says how much this store has to do.
+func (s *Store) Load() *pb.StoreCapacity {
+	out := &pb.StoreCapacity{}
+	for _, r := range s.Replicas() {
+		out.Ranges++
+		if r.LeaderTerm() != 0 {
+			out.Leads++
+		}
 	}
 	return out
 }
@@ -213,8 +225,13 @@ func holdsAny(desc *pb.RangeDescriptor, req *pb.BatchRequest) bool {
 // its clock is ahead of every timestamp that was read, and of every one that was written,
 // under any earlier leader. The same goes for a range that was split off: its members
 // have all been told of the split by a leader of the old range, or by one of their own.
+// And if more than one change of members lies between the two leaders, so that the quorums
+// need not have a voter in common, the new leader has been told of the last one in turn.
 func (s *Store) HandleRaftMessages(msgs []*pb.RaftMessage) {
 	for _, m := range msgs {
+		if m.ToNode != s.NodeID {
+			continue // to a node that used to have this address
+		}
 		s.Clock.Update(pb.ToHLC(m.Clock))
 		s.mu.RLock()
 		r, running := s.replicas[m.RangeId], s.running
@@ -233,6 +250,9 @@ func (s *Store) HandleRaftMessages(msgs []*pb.RaftMessage) {
 // it says is what one with an empty log would say. The leader then finds out that it has
 // to send a snapshot, with which the replica comes into being.
 func (s *Store) askForSnapshot(m *pb.RaftMessage) {
+	if last, err := loadReplicaID(s.Engine, m.RangeId); err != nil || last >= m.To {
+		return // it did exist
+	}
 	answer := raft.Message{From: m.To, To: m.From, Term: m.Term}
 	switch raft.MessageType(m.Type) {
 	case raft.MsgHeartbeat:
@@ -250,7 +270,7 @@ func (s *Store) send(node int32, rangeID int64, msgs []raft.Message) {
 	now := pb.FromHLC(s.Clock.Now())
 	for i, m := range msgs {
 		out[i] = raftMessageToProto(m)
-		out[i].RangeId, out[i].FromNode, out[i].Clock = rangeID, s.NodeID, now
+		out[i].RangeId, out[i].FromNode, out[i].ToNode, out[i].Clock = rangeID, s.NodeID, node, now
 	}
 	s.Transport.Send(node, out)
 }
@@ -300,7 +320,8 @@ func (s *Store) InstallSnapshot(ctx context.Context, chunks iter.Seq2[*pb.Snapsh
 
 // snapshotTarget returns the replica that a snapshot of the range is for, or nil if it
 // can be created. That is not so while another replica holds some of the keys. In that
-// case it is behind, and has not yet learned that the range was split off from its own.
+// case it is behind, and has not yet learned that the range was split off from its own, or
+// that it was removed.
 func (s *Store) snapshotTarget(desc *pb.RangeDescriptor) (*Replica, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -311,8 +332,14 @@ func (s *Store) snapshotTargetLocked(desc *pb.RangeDescriptor) (*Replica, error)
 	if !s.running {
 		return nil, errStopped
 	}
-	if r := s.replicas[desc.RangeId]; r != nil {
+	id := desc.Replica(s.NodeID).GetReplicaId()
+	if r := s.replicas[desc.RangeId]; r != nil && r.id == id {
 		return r, nil
+	}
+	if last, err := loadReplicaID(s.Engine, desc.RangeId); err != nil {
+		return nil, err
+	} else if last >= id {
+		return nil, fmt.Errorf("kvserver: replica %d of range %d no longer exists on node %d", id, desc.RangeId, s.NodeID)
 	}
 	for _, r := range s.replicas {
 		if have := r.Descriptor(); have.Span().Overlaps(desc.Span()) {
@@ -332,7 +359,7 @@ func (s *Store) createFromSnapshot(in *incomingSnapshot) (*Replica, error) {
 	if r != nil {
 		return nil, fmt.Errorf("kvserver: range %d has just been created on node %d", in.desc.RangeId, s.NodeID)
 	}
-	if r, err = newReplica(s, in.desc); err != nil {
+	if r, err = newReplica(s, in.desc, in.desc.Replica(s.NodeID).ReplicaId); err != nil {
 		return nil, err
 	}
 	s.replicas[in.desc.RangeId] = r
@@ -349,7 +376,7 @@ func (s *Store) finishSplit(r *Replica, left, right *pb.RangeDescriptor) error {
 	if !s.running {
 		return nil
 	}
-	created, err := newReplica(s, right)
+	created, err := newReplica(s, right, right.Replica(s.NodeID).ReplicaId)
 	if err != nil {
 		return err
 	}

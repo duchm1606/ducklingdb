@@ -9,12 +9,10 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/duchm1606/ducklingdb/internal/kv/kvserver"
 	pb "github.com/duchm1606/ducklingdb/internal/proto"
-	"github.com/duchm1606/ducklingdb/internal/rpc"
 )
 
 const (
@@ -25,8 +23,6 @@ const (
 	raftBatchBytes = 4 << 20
 )
 
-var errUnknownNode = errors.New("its address is not known yet")
-
 // raftTransport delivers outbound Raft messages over gRPC.
 //
 // Each node has one worker and a bounded queue, so an unreachable node costs a
@@ -35,15 +31,15 @@ var errUnknownNode = errors.New("its address is not known yet")
 // whatever a follower has not acknowledged. While one call is under way, messages of all
 // ranges pile up, and go into the next one together.
 type raftTransport struct {
-	conns   *nodeConns
-	stopper *Stopper
+	addresses *addressBook
+	stopper   *Stopper
 
 	mu     sync.Mutex
 	queues map[int32]chan *pb.RaftMessage
 }
 
-func newRaftTransport(conns *nodeConns, stopper *Stopper) *raftTransport {
-	return &raftTransport{conns: conns, stopper: stopper, queues: make(map[int32]chan *pb.RaftMessage)}
+func newRaftTransport(addresses *addressBook, stopper *Stopper) *raftTransport {
+	return &raftTransport{addresses: addresses, stopper: stopper, queues: make(map[int32]chan *pb.RaftMessage)}
 }
 
 // Send implements kvserver.Transport.
@@ -70,16 +66,7 @@ func (t *raftTransport) queue(node int32) chan *pb.RaftMessage {
 }
 
 func (t *raftTransport) deliver(to int32, queue <-chan *pb.RaftMessage) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
-		select {
-		case <-t.stopper.ShouldStop():
-			cancel() // do not make shutdown wait for a slow peer
-		case <-ctx.Done():
-		}
-	}()
-
+	ctx := t.stopper.Context() // lest shutdown waits for a slow peer
 	reachable := true
 	for {
 		var batch pb.RaftMessageBatch
@@ -108,7 +95,7 @@ func (t *raftTransport) deliver(to int32, queue <-chan *pb.RaftMessage) {
 }
 
 func (t *raftTransport) step(ctx context.Context, to int32, batch *pb.RaftMessageBatch) error {
-	conn, err := t.conns.dial(to)
+	conn, err := t.addresses.dial(to)
 	if err != nil {
 		return err
 	}
@@ -120,7 +107,7 @@ func (t *raftTransport) step(ctx context.Context, to int32, batch *pb.RaftMessag
 
 // SendSnapshot implements kvserver.Transport.
 func (t *raftTransport) SendSnapshot(ctx context.Context, to int32, chunks iter.Seq2[*pb.SnapshotChunk, error]) error {
-	conn, err := t.conns.dial(to)
+	conn, err := t.addresses.dial(to)
 	if err != nil {
 		return err
 	}
@@ -166,40 +153,4 @@ func (s *raftService) InstallSnapshot(stream pb.RaftService_InstallSnapshotServe
 		return err
 	}
 	return stream.SendAndClose(&pb.SnapshotResponse{})
-}
-
-// nodeConns connects to nodes by their ID. It learns the addresses from gossip.
-type nodeConns struct {
-	rpcCtx *rpc.Context
-
-	mu    sync.RWMutex
-	addrs map[int32]string
-}
-
-func (c *nodeConns) learn(desc *pb.NodeDescriptor) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.addrs[desc.NodeId] = desc.Address
-}
-
-// nodeAt returns the ID of the node with the given address, or 0 if it is not known.
-func (c *nodeConns) nodeAt(addr string) int32 {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	for id, a := range c.addrs {
-		if a == addr {
-			return id
-		}
-	}
-	return 0
-}
-
-func (c *nodeConns) dial(node int32) (*grpc.ClientConn, error) {
-	c.mu.RLock()
-	addr := c.addrs[node]
-	c.mu.RUnlock()
-	if addr == "" {
-		return nil, errUnknownNode
-	}
-	return c.rpcCtx.GRPCDialNode(addr)
 }

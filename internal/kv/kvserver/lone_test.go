@@ -38,7 +38,8 @@ func newLoneStore(t *testing.T) *Store {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { eng.Close() })
-	if err := Bootstrap(eng, []int32{1, 2, 3}); err != nil {
+	b := eng.NewBatch()
+	if err := errors.Join(Bootstrap(b, 1, 1, 2, 3), b.Commit()); err != nil {
 		t.Fatal(err)
 	}
 	return NewStore(StoreConfig{NodeID: 1, Engine: eng, Transport: silence{},
@@ -63,7 +64,7 @@ func appendEntries(s *Store, term uint64, commands ...[]byte) {
 		m.Entries = append(m.Entries, raft.Entry{Term: term, Index: uint64(i) + 2, Data: data})
 	}
 	pm := raftMessageToProto(m)
-	pm.RangeId, pm.FromNode = 1, 2
+	pm.RangeId, pm.FromNode, pm.ToNode = 1, 2, 1
 	s.HandleRaftMessages([]*pb.RaftMessage{pm})
 }
 
@@ -135,7 +136,7 @@ func TestProposalLostToNewLeaderIsNotAcknowledged(t *testing.T) {
 // applied, the coordinator would run the transaction a second time.
 func TestNewLeaderGivesNoVerdictBeforeItHasCaughtUp(t *testing.T) {
 	s := newLoneStore(t)
-	r, err := newReplica(s, mustLoad(t, s))
+	r, err := newReplica(s, mustLoad(t, s), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,11 +221,16 @@ func TestUnknownRangeGetsNoVote(t *testing.T) {
 	s.Transport = recorder{sent: sent}
 	start(t, s)
 	s.HandleRaftMessages([]*pb.RaftMessage{
-		{RangeId: 7, FromNode: 2, From: 2, To: 1, Term: 9, Type: uint32(raft.MsgVote), Index: 100, LogTerm: 9},
-		{RangeId: 7, FromNode: 2, From: 2, To: 1, Term: 9, Type: uint32(raft.MsgApp), Index: 100, LogTerm: 9},
+		{RangeId: 7, FromNode: 2, ToNode: 1, From: 2, To: 1, Term: 9, Type: uint32(raft.MsgVote), Index: 100, LogTerm: 9},
+		{RangeId: 7, FromNode: 2, ToNode: 1, From: 2, To: 1, Term: 9, Type: uint32(raft.MsgApp), Index: 100, LogTerm: 9},
 	})
 	for {
-		m := <-sent
+		var m *pb.RaftMessage
+		select {
+		case m = <-sent:
+		case <-time.After(5 * time.Second):
+			t.Fatal("no answer")
+		}
 		if m.RangeId != 7 {
 			continue
 		}
@@ -246,5 +252,44 @@ func (r recorder) Send(_ int32, msgs []*pb.RaftMessage) {
 		case r.sent <- m:
 		default:
 		}
+	}
+}
+
+// A replica can be told of its removal together with what happened next. That is none of
+// its business any more, least of all a split, which would give it a part in a range that
+// has no place for it.
+func TestRemovedReplicaDoesNotFollowTheRange(t *testing.T) {
+	s := newLoneStore(t)
+	r := start(t, s)
+	change := func(c *pb.DescriptorChange) []byte {
+		data, err := proto.Marshal(&pb.Command{Now: pb.FromHLC(s.Clock.Now()), Change: c})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	others := []*pb.ReplicaDescriptor{{NodeId: 2, ReplicaId: 2}, {NodeId: 3, ReplicaId: 3}}
+	appendEntries(s, 5,
+		change(&pb.DescriptorChange{Range: &pb.RangeDescriptor{RangeId: 1, Generation: 2, Replicas: others, NextReplicaId: 4}}),
+		change(&pb.DescriptorChange{
+			Range:    &pb.RangeDescriptor{RangeId: 1, Generation: 3, EndKey: []byte("m"), Replicas: others, NextReplicaId: 4},
+			SplitOff: &pb.RangeDescriptor{RangeId: 2, Generation: 3, StartKey: []byte("m"), Replicas: others, NextReplicaId: 4}}))
+	for deadline := time.Now().Add(5 * time.Second); r.Descriptor().Generation == 1; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the commands were not applied")
+		}
+	}
+	if got := r.Descriptor(); got.Generation != 2 || len(s.Replicas()) != 1 {
+		t.Errorf("the replica believes that the range is %v, and the store has %d", got, len(s.Replicas()))
+	}
+	// As before, it can be brought up after a restart, and then be removed.
+	s.Stop()
+	again := NewStore(s.StoreConfig)
+	r = start(t, again)
+	if r == nil || r.ID() != 1 {
+		t.Fatalf("after a restart the replica is %v", r)
+	}
+	if err := again.Remove(r); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -1,6 +1,7 @@
 package liveness
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -12,6 +13,8 @@ import (
 
 	pb "github.com/duchm1606/ducklingdb/internal/proto"
 )
+
+const testInterval = 50 * time.Millisecond
 
 func setupLiveness(t *testing.T, nodeID int32, wallTime int64) (*NodeLiveness, *hlc.ManualClock) {
 	t.Helper()
@@ -28,23 +31,19 @@ func setupLiveness(t *testing.T, nodeID int32, wallTime int64) (*NodeLiveness, *
 	stopper := stop.NewStopper()
 	t.Cleanup(stopper.Stop)
 
-	srv, err := rpc.NewServer(":0")
+	srv, err := rpc.NewServer(":0", nil)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
-	rpcCtx := rpc.NewContext()
+	rpcCtx := rpc.NewContext(nil)
 	t.Cleanup(rpcCtx.Close)
 
-	g := gossip.New(nodeID, srv.Addr(), rpcCtx, stopper)
+	g := gossip.New(nodeID, srv.Addr(), rpcCtx, stopper, time.Second)
 	pb.RegisterGossipServiceServer(srv.GRPCServer(), g)
 	srv.Start()
 	t.Cleanup(srv.Stop)
 
-	nl := New(nodeID, engine, clock, g, stopper)
-	nl.interval = 50 * time.Millisecond
-	nl.livenessThreshold = 200 * time.Millisecond
-
-	return nl, wall
+	return New(nodeID, engine, clock, g, stopper, testInterval), wall
 }
 
 func TestHeartbeatWritesRecord(t *testing.T) {
@@ -83,14 +82,13 @@ func TestIsLiveAfterHeartbeat(t *testing.T) {
 
 func TestIsNotLiveAfterExpiry(t *testing.T) {
 	nl, wall := setupLiveness(t, 1, 1_000_000_000)
-	nl.livenessThreshold = 10 * time.Millisecond
 
 	if err := nl.Heartbeat(); err != nil {
 		t.Fatalf("Heartbeat: %v", err)
 	}
 
 	// Advance the manual clock past the expiration.
-	wall.Increment(int64(100 * time.Millisecond))
+	wall.Increment(int64(missable*testInterval + 1))
 
 	if nl.IsLive(1) {
 		t.Fatal("node should be dead after expiry")
@@ -109,17 +107,16 @@ func TestEpochIncrementsOnRestart(t *testing.T) {
 	stopper := stop.NewStopper()
 	defer stopper.Stop()
 
-	srv, _ := rpc.NewServer(":0")
-	rpcCtx := rpc.NewContext()
+	srv, _ := rpc.NewServer(":0", nil)
+	rpcCtx := rpc.NewContext(nil)
 	defer rpcCtx.Close()
-	g := gossip.New(1, srv.Addr(), rpcCtx, stopper)
+	g := gossip.New(1, srv.Addr(), rpcCtx, stopper, time.Second)
 	pb.RegisterGossipServiceServer(srv.GRPCServer(), g)
 	srv.Start()
 	defer srv.Stop()
 
 	// First "run" — epoch becomes 1.
-	nl1 := New(1, engine, clock, g, stopper)
-	nl1.livenessThreshold = 200 * time.Millisecond
+	nl1 := New(1, engine, clock, g, stopper, testInterval)
 	if err := nl1.Heartbeat(); err != nil {
 		t.Fatalf("first heartbeat: %v", err)
 	}
@@ -129,8 +126,7 @@ func TestEpochIncrementsOnRestart(t *testing.T) {
 	}
 
 	// "Restart" — new NodeLiveness instance with same engine → epoch becomes 2.
-	nl2 := New(1, engine, clock, g, stopper)
-	nl2.livenessThreshold = 200 * time.Millisecond
+	nl2 := New(1, engine, clock, g, stopper, testInterval)
 	if err := nl2.Heartbeat(); err != nil {
 		t.Fatalf("restart heartbeat: %v", err)
 	}
@@ -149,28 +145,27 @@ func TestLivenessGossipPropagation(t *testing.T) {
 	engine1, _ := lsm.OpenLSM(lsm.LSMOptions{Dir: t.TempDir()})
 	defer engine1.Close()
 	clock1 := hlc.NewClock(hlc.NewManualClock(1_000_000_000), 500*time.Millisecond)
-	srv1, _ := rpc.NewServer(":0")
-	rpcCtx1 := rpc.NewContext()
+	srv1, _ := rpc.NewServer(":0", nil)
+	rpcCtx1 := rpc.NewContext(nil)
 	defer rpcCtx1.Close()
-	g1 := gossip.New(1, srv1.Addr(), rpcCtx1, stopper)
+	g1 := gossip.New(1, srv1.Addr(), rpcCtx1, stopper, time.Second)
 	pb.RegisterGossipServiceServer(srv1.GRPCServer(), g1)
 	srv1.Start()
 	defer srv1.Stop()
-	nl1 := New(1, engine1, clock1, g1, stopper)
-	nl1.livenessThreshold = 5 * time.Second
+	nl1 := New(1, engine1, clock1, g1, stopper, testInterval)
 
 	// --- Node 2 setup ---
 	engine2, _ := lsm.OpenLSM(lsm.LSMOptions{Dir: t.TempDir()})
 	defer engine2.Close()
 	clock2 := hlc.NewClock(hlc.NewManualClock(1_000_000_000), 500*time.Millisecond)
-	srv2, _ := rpc.NewServer(":0")
-	rpcCtx2 := rpc.NewContext()
+	srv2, _ := rpc.NewServer(":0", nil)
+	rpcCtx2 := rpc.NewContext(nil)
 	defer rpcCtx2.Close()
-	g2 := gossip.New(2, srv2.Addr(), rpcCtx2, stopper)
+	g2 := gossip.New(2, srv2.Addr(), rpcCtx2, stopper, time.Second)
 	pb.RegisterGossipServiceServer(srv2.GRPCServer(), g2)
 	srv2.Start()
 	defer srv2.Stop()
-	nl2 := New(2, engine2, clock2, g2, stopper)
+	nl2 := New(2, engine2, clock2, g2, stopper, testInterval)
 
 	// Node 1 heartbeats → gossips its liveness.
 	if err := nl1.Heartbeat(); err != nil {
@@ -208,4 +203,32 @@ func TestLivenessGossipPropagation(t *testing.T) {
 // test-only helper function in the same package.
 func triggerGossip(g *gossip.Gossip, addr string) error {
 	return g.GossipWithPeerForTest(addr)
+}
+
+func TestSilentFor(t *testing.T) {
+	const start = int64(time.Hour)
+	nl, wall := setupLiveness(t, 1, start)
+	check := func(node int32, want time.Duration) {
+		t.Helper()
+		if got := nl.SilentFor(node); got != want {
+			t.Errorf("node %d is said to be silent for %v, want %v", node, got, want)
+		}
+	}
+	heard := func(node int32, expires int64) {
+		data, err := json.Marshal(Liveness{NodeID: node, Epoch: 1, Expiration: hlc.Timestamp{WallTime: expires}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nl.onLivenessGossip("", data)
+	}
+	heard(2, start+int64(time.Second))
+	heard(3, start-int64(time.Minute)) // somebody remembers a node that is long gone
+	check(2, 0)
+	wall.Increment(int64(3 * time.Second))
+	check(2, 2*time.Second)
+	// This node was down itself until 3 seconds ago, so it cannot blame others for more.
+	check(3, 3*time.Second)
+	check(4, 3*time.Second)
+	heard(3, start+int64(time.Minute))
+	check(3, 0)
 }

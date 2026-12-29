@@ -6,6 +6,7 @@ option go_package = "github.com/duchm1606/ducklingdb/internal/proto";
 
 import "internal/proto/api.proto";
 import "internal/proto/data.proto";
+import "internal/proto/metadata.proto";
 import "internal/proto/raft.proto";
 
 // Internal is the node-to-node RPC service. Every DucklingDB node
@@ -19,18 +20,24 @@ service Internal {
   // and clock offset measurement between peers.
   rpc Heartbeat(PingRequest) returns (PingResponse) {}
 
-  // AllocateNodeID is called by a joining node to obtain a unique NodeID
-  // and learn the cluster's identity. Only bootstrap nodes handle this.
-  rpc AllocateNodeID(AllocateNodeIDRequest) returns (AllocateNodeIDResponse) {}
+  // AllocateNodeID makes the caller a new member of the cluster. Any member can be asked.
+  rpc AllocateNodeID(AllocateNodeIDRequest) returns (NodeIdentity) {}
+
+  // Status describes the cluster the way the receiving node sees it.
+  rpc Status(StatusRequest) returns (StatusResponse) {}
 }
 
-// AllocateNodeIDRequest is sent by a node that wants to join the cluster.
 message AllocateNodeIDRequest {}
 
-// AllocateNodeIDResponse carries the assigned NodeID and the cluster's UUID.
-message AllocateNodeIDResponse {
-  int32 node_id = 1;
-  bytes cluster_id = 2;  // 16-byte cluster UUID
+message StatusRequest {}
+
+message StatusResponse {
+  NodeIdentity self = 1;  // the node that answers
+  repeated NodeStatus nodes = 2;
+  // All ranges, in the order of their keys. They are read like any other data. If that
+  // is not possible, ranges_error says why.
+  repeated RangeDescriptor ranges = 3;
+  string ranges_error = 4;
 }
 
 // PingRequest carries the sender's identity and current HLC timestamp.

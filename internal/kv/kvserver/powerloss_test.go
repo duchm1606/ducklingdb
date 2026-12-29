@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -121,6 +122,7 @@ func TestPowerLossLosesNothingAcknowledged(t *testing.T) {
 
 	const writers = 4
 	var acknowledged [writers]int
+	var total atomic.Int64
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for w := range writers {
@@ -137,12 +139,18 @@ func TestPowerLossLosesNothingAcknowledged(t *testing.T) {
 					return
 				}
 				acknowledged[w] = n
+				total.Add(1)
 			}
 		})
 	}
 	for round := range 12 {
-		c.Leader(1)
-		time.Sleep(time.Duration(50+rand.IntN(200)) * time.Millisecond)
+		target := total.Load() + 50 + rand.Int64N(100)
+		kvtest.Eventually(t, "progress", func() error {
+			if n := total.Load(); n < target {
+				return fmt.Errorf("%d writes so far, want %d", n, target)
+			}
+			return nil
+		})
 		victims := []int32{1, 2, 3}
 		if round%3 > 0 {
 			victims = victims[round%3 : round%3+1]

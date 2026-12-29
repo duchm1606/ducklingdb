@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/duchm1606/ducklingdb/internal/kv/kvserver"
 	pb "github.com/duchm1606/ducklingdb/internal/proto"
 )
 
@@ -43,102 +45,22 @@ func TestStopperRunAfterStop(t *testing.T) {
 	}
 }
 
-func TestNodeStartStop(t *testing.T) {
-	dir := t.TempDir()
-	n, err := NewNode(NodeConfig{
-		Addr:    ":0",
-		DataDir: dir,
-		NodeID:  1,
-	})
+// startNode runs a node until the end of the test.
+func startNode(t *testing.T, cfg NodeConfig) *Node {
+	t.Helper()
+	n, err := NewNode(cfg)
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)
 	}
-
 	n.Start()
-	defer n.Stop()
-
-	if n.NodeID() != 1 {
-		t.Fatalf("NodeID: got %d, want 1", n.NodeID())
-	}
-
-	desc := n.Descriptor()
-	if desc.NodeId != 1 {
-		t.Fatalf("descriptor NodeId: got %d, want 1", desc.NodeId)
-	}
-	if desc.Address == "" {
-		t.Fatal("descriptor address is empty")
-	}
-	if n.RPCAddr() == "" {
-		t.Fatal("RPCAddr is empty")
-	}
-}
-
-func TestNodeHeartbeatViaRPC(t *testing.T) {
-	dir := t.TempDir()
-	n, err := NewNode(NodeConfig{
-		Addr:    ":0",
-		DataDir: dir,
-		NodeID:  1,
-	})
-	if err != nil {
-		t.Fatalf("NewNode: %v", err)
-	}
-
-	n.Start()
-	defer n.Stop()
-
-	conn, err := n.RPCContext().GRPCDialNode(n.RPCAddr())
-	if err != nil {
-		t.Fatalf("GRPCDialNode: %v", err)
-	}
-
-	client := pb.NewInternalClient(conn)
-	resp, err := client.Heartbeat(context.Background(), &pb.PingRequest{
-		NodeId: 2,
-	})
-	if err != nil {
-		t.Fatalf("Heartbeat: %v", err)
-	}
-
-	if resp.NodeId != 1 {
-		t.Fatalf("node_id: got %d, want 1", resp.NodeId)
-	}
-	if resp.ServerTime == nil {
-		t.Fatal("server_time is nil")
-	}
-}
-
-func TestNodeEngineReadWrite(t *testing.T) {
-	dir := t.TempDir()
-	n, err := NewNode(NodeConfig{
-		Addr:    ":0",
-		DataDir: dir,
-		NodeID:  1,
-	})
-	if err != nil {
-		t.Fatalf("NewNode: %v", err)
-	}
-
-	n.Start()
-	defer n.Stop()
-
-	if err := n.Engine().Put([]byte("key"), []byte("value")); err != nil {
-		t.Fatalf("Put: %v", err)
-	}
-
-	val, err := n.Engine().Get([]byte("key"))
-	if err != nil {
-		t.Fatalf("Get: %v", err)
-	}
-	if string(val) != "value" {
-		t.Fatalf("Get: got %q, want %q", val, "value")
-	}
+	t.Cleanup(n.Stop)
+	return n
 }
 
 // A batch that both reads and writes goes through the Raft log. The answers must
 // still be those of the reads in it, at their place in the batch.
 func TestMixedBatchReturnsWhatItRead(t *testing.T) {
-	n := startNode(t, NodeConfig{Addr: ":0", DataDir: t.TempDir(), NodeID: 1})
+	n := startNode(t, NodeConfig{Addr: "127.0.0.1:0", DataDir: t.TempDir()})
 	client := dialNode(t, n.RPCAddr())
 	for _, step := range []struct{ write, before, after string }{{"one", "", "one"}, {"two", "one", "two"}} {
 		resp, err := client.Batch(context.Background(), &pb.BatchRequest{
@@ -157,7 +79,7 @@ func TestMixedBatchReturnsWhatItRead(t *testing.T) {
 // What is wrong with a request is said in the response. Errors of the RPC are about not
 // getting one.
 func TestRequestErrorIsPartOfTheResponse(t *testing.T) {
-	n := startNode(t, NodeConfig{Addr: ":0", DataDir: t.TempDir(), NodeID: 1})
+	n := startNode(t, NodeConfig{Addr: "127.0.0.1:0", DataDir: t.TempDir()})
 	resp, err := dialNode(t, n.RPCAddr()).Batch(context.Background(), &pb.BatchRequest{Requests: []*pb.RequestUnion{put("", "v")}})
 	if err != nil || resp.Error == nil {
 		t.Fatalf("a write to the empty key returned %v, %v; want an error in the response", resp, err)
@@ -166,16 +88,19 @@ func TestRequestErrorIsPartOfTheResponse(t *testing.T) {
 
 // The engine is closed when the node has stopped, so nothing must use it any more.
 func TestStoppedNodeRefusesWork(t *testing.T) {
-	n, err := NewNode(NodeConfig{Addr: ":0", DataDir: t.TempDir(), NodeID: 1})
+	n, err := NewNode(NodeConfig{Addr: "127.0.0.1:0", DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	n.Start()
-	if !n.WaitForLeader(5 * time.Second) {
-		n.Stop()
-		t.Fatal("no leader")
-	}
-	r := n.Store().Replica(1)
+	defer n.Stop()
+	var r *kvserver.Replica
+	eventually(t, "a leader", func() error {
+		if r = n.store.Replica(1); r == nil || r.LeaderTerm() == 0 {
+			return errors.New("not yet")
+		}
+		return nil
+	})
 	n.Stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

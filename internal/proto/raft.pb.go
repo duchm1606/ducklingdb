@@ -153,6 +153,8 @@ type RaftMessage struct {
 	ReadSeq       uint64                 `protobuf:"varint,13,opt,name=read_seq,json=readSeq,proto3" json:"read_seq,omitempty"` // ReadIndex request being confirmed (MsgHeartbeat, echoed in its response)
 	Clock         *Timestamp             `protobuf:"bytes,14,opt,name=clock,proto3" json:"clock,omitempty"`                     // sender's clock, see kvserver.Store.HandleRaftMessages
 	FromNode      int32                  `protobuf:"varint,15,opt,name=from_node,json=fromNode,proto3" json:"from_node,omitempty"`
+	ToNode        int32                  `protobuf:"varint,16,opt,name=to_node,json=toNode,proto3" json:"to_node,omitempty"` // another node may have taken over the address
+	Transfer      bool                   `protobuf:"varint,17,opt,name=transfer,proto3" json:"transfer,omitempty"`           // the leader has asked for this election (MsgVote)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -290,6 +292,20 @@ func (x *RaftMessage) GetFromNode() int32 {
 		return x.FromNode
 	}
 	return 0
+}
+
+func (x *RaftMessage) GetToNode() int32 {
+	if x != nil {
+		return x.ToNode
+	}
+	return 0
+}
+
+func (x *RaftMessage) GetTransfer() bool {
+	if x != nil {
+		return x.Transfer
+	}
+	return false
 }
 
 // RaftMessageBatch is everything one node has to tell another at the moment.
@@ -536,7 +552,7 @@ const file_internal_proto_raft_proto_rawDesc = "" +
 	"\x04data\x18\x03 \x01(\fR\x04data\"@\n" +
 	"\x14RaftSnapshotMetadata\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x04R\x05index\x12\x12\n" +
-	"\x04term\x18\x02 \x01(\x04R\x04term\"\xdc\x03\n" +
+	"\x04term\x18\x02 \x01(\x04R\x04term\"\x91\x04\n" +
 	"\vRaftMessage\x12\x19\n" +
 	"\brange_id\x18\x01 \x01(\x03R\arangeId\x12\x12\n" +
 	"\x04from\x18\x02 \x01(\x04R\x04from\x12\x0e\n" +
@@ -554,7 +570,9 @@ const file_internal_proto_raft_proto_rawDesc = "" +
 	"\bsnapshot\x18\f \x01(\v2&.ducklingdb.proto.RaftSnapshotMetadataR\bsnapshot\x12\x19\n" +
 	"\bread_seq\x18\r \x01(\x04R\areadSeq\x121\n" +
 	"\x05clock\x18\x0e \x01(\v2\x1b.ducklingdb.proto.TimestampR\x05clock\x12\x1b\n" +
-	"\tfrom_node\x18\x0f \x01(\x05R\bfromNode\"M\n" +
+	"\tfrom_node\x18\x0f \x01(\x05R\bfromNode\x12\x17\n" +
+	"\ato_node\x18\x10 \x01(\x05R\x06toNode\x12\x1a\n" +
+	"\btransfer\x18\x11 \x01(\bR\btransfer\"M\n" +
 	"\x10RaftMessageBatch\x129\n" +
 	"\bmessages\x18\x01 \x03(\v2\x1d.ducklingdb.proto.RaftMessageR\bmessages\"\x15\n" +
 	"\x13RaftMessageResponse\"\xba\x01\n" +

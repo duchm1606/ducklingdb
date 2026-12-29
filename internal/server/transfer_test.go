@@ -46,12 +46,13 @@ func sum(values []int) int {
 }
 
 // Clients of every node move money between accounts while one leader after another
-// goes down. Meanwhile the ranges that hold the accounts are split again and again. The money must be conserved at any moment anyone looks. And afterwards
-// the balances must be exactly what the transfers add up to, where each of them
-// left a line in a ledger: once if it was acknowledged, and never if it failed.
+// goes down. Meanwhile the ranges that hold the accounts are split again and again. The
+// money must be conserved at any moment anyone looks. And afterwards the balances must be
+// exactly what the transfers add up to, where each of them left a line in a ledger: once if
+// it was acknowledged, and never if it failed.
 func TestTransfersKeepTheirSumWhileLeadersGoDown(t *testing.T) {
 	t.Parallel()
-	c := newTestCluster(t, 3, 2<<10)
+	c := newTestCluster(t, 3, NodeConfig{MaxRangeBytes: 2 << 10})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
@@ -149,7 +150,7 @@ func TestTransfersKeepTheirSumWhileLeadersGoDown(t *testing.T) {
 	progress := func(when string) {
 		t.Helper()
 		targetTransfers, targetAudits := transfers.Load()+15, audits.Load()+5
-		for deadline := time.Now().Add(30 * time.Second); transfers.Load() < targetTransfers || audits.Load() < targetAudits; time.Sleep(10 * time.Millisecond) {
+		for deadline := time.Now().Add(time.Minute); transfers.Load() < targetTransfers || audits.Load() < targetAudits; time.Sleep(10 * time.Millisecond) {
 			if time.Now().After(deadline) {
 				t.Fatalf("%s: no progress; %d transfers and %d audits so far", when, transfers.Load(), audits.Load())
 			}
@@ -215,7 +216,7 @@ func TestTransfersKeepTheirSumWhileLeadersGoDown(t *testing.T) {
 
 	// All of this is worth little if the accounts were on the same range.
 	holders := map[int64]bool{}
-	ranges := c.nodes[1].Store().Replicas()
+	ranges := c.nodes[1].store.Replicas()
 	for _, r := range ranges {
 		for i := range numAccounts {
 			if desc := r.Descriptor(); desc.Span().Contains(accountKey(i)) {

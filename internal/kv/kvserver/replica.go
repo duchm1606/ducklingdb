@@ -74,6 +74,7 @@ type Replica struct {
 	stepc     chan *pb.RaftMessage
 	snapshotc chan *incomingSnapshot
 	sentc     chan sentSnapshot
+	callc     chan func() // see inLoop
 
 	// Touched only by the loop.
 	pending        map[uint64]pendingProposal // by log index
@@ -101,28 +102,20 @@ type Replica struct {
 }
 
 // newReplica returns the replica of a range that has been stored in the engine, or that
-// is about to be created from a snapshot.
-func newReplica(s *Store, desc *pb.RangeDescriptor) (*Replica, error) {
-	self := desc.Replica(s.NodeID)
-	if self == nil {
-		return nil, fmt.Errorf("range %d has no replica on node %d", desc.RangeId, s.NodeID)
-	}
+// is about to be created from a snapshot. The range may have removed it since.
+func newReplica(s *Store, desc *pb.RangeDescriptor, id uint64) (*Replica, error) {
 	logStorage, err := raft.OpenLogStorage(s.Engine, raftPrefix(desc.RangeId))
 	if err != nil {
 		return nil, err
 	}
-	var members []uint64
-	for _, m := range desc.Replicas {
-		members = append(members, m.ReplicaId)
-	}
-	rn, err := raft.NewRawNode(self.ReplicaId, members, logStorage)
+	rn, err := raft.NewRawNode(id, raftMembers(desc), logStorage)
 	if err != nil {
 		return nil, err
 	}
 	r := &Replica{
 		store:     s,
 		rangeID:   desc.RangeId,
-		id:        self.ReplicaId,
+		id:        id,
 		rn:        rn,
 		log:       logStorage,
 		propc:     make(chan proposal, 64),
@@ -130,6 +123,7 @@ func newReplica(s *Store, desc *pb.RangeDescriptor) (*Replica, error) {
 		stepc:     make(chan *pb.RaftMessage, 256),
 		snapshotc: make(chan *incomingSnapshot),
 		sentc:     make(chan sentSnapshot),
+		callc:     make(chan func()),
 		pending:   make(map[uint64]pendingProposal),
 
 		checkingReads:  make(map[uint64][]readRequest),
@@ -140,9 +134,6 @@ func newReplica(s *Store, desc *pb.RangeDescriptor) (*Replica, error) {
 	r.desc.Store(desc)
 	r.learnNodes(desc)
 	r.ctx, r.cancel = context.WithCancelCause(context.Background())
-	if len(members) == 1 {
-		rn.Campaign() // there is no one to wait for
-	}
 	return r, nil
 }
 
@@ -155,13 +146,16 @@ func (r *Replica) learnNodes(desc *pb.RangeDescriptor) {
 // start begins the Ready loop. If there is an initial snapshot, it comes before all else.
 func (r *Replica) start(initial *incomingSnapshot) {
 	r.stopped.Go(func() {
+		var err error
 		if initial != nil {
-			if err := r.receiveSnapshot(initial); err != nil {
-				r.halt(err)
-				return
-			}
+			err = r.receiveSnapshot(initial)
 		}
-		r.run()
+		if err == nil {
+			err = r.run()
+		}
+		if err != nil {
+			r.halt(err)
+		}
 	})
 }
 
@@ -170,6 +164,10 @@ func (r *Replica) signalStop() { r.cancel(errStopped) }
 // Descriptor returns the descriptor of the range as far as this replica has applied the
 // log. It must not be modified.
 func (r *Replica) Descriptor() *pb.RangeDescriptor { return r.desc.Load() }
+
+// ID identifies this replica in the range's Raft group. A node that leaves a range and
+// comes back has another one.
+func (r *Replica) ID() uint64 { return r.id }
 
 // LeaderNode returns the node that leads the range as far as this replica knows, or 0.
 func (r *Replica) LeaderNode() int32 { return r.leaderNode.Load() }
@@ -239,14 +237,24 @@ func (r *Replica) step(m *pb.RaftMessage) {
 }
 
 // run is the Ready loop. Whatever has piled up while it was busy it takes in one go:
-// each round costs several disk writes, no matter how much work they are for.
-func (r *Replica) run() {
+// each round costs several disk writes, no matter how much work they are for. It returns
+// nil when the replica is to stop.
+func (r *Replica) run() error {
+	if err := r.handleAllReady(); err != nil {
+		return err
+	}
+	if m := raftMembers(r.Descriptor()); len(m.Voters) == 1 && m.Voters[0] == r.id {
+		r.rn.Campaign() // there is no one to wait for
+	}
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 	for {
+		if err := r.handleAllReady(); err != nil {
+			return err
+		}
 		select {
 		case <-r.ctx.Done():
-			return
+			return nil
 		case <-ticker.C:
 			r.rn.Tick()
 		case prop := <-r.propc:
@@ -267,19 +275,23 @@ func (r *Replica) run() {
 			}
 		case in := <-r.snapshotc:
 			if err := r.receiveSnapshot(in); err != nil {
-				r.halt(err)
-				return
+				return err
 			}
 		case sent := <-r.sentc:
 			r.snapshotSent(sent)
-		}
-		for r.startQueuedReads(); r.rn.HasReady(); r.startQueuedReads() {
-			if err := r.handleReady(); err != nil {
-				r.halt(err)
-				return
-			}
+		case call := <-r.callc:
+			call()
 		}
 	}
+}
+
+func (r *Replica) handleAllReady() error {
+	for r.startQueuedReads(); r.rn.HasReady(); r.startQueuedReads() {
+		if err := r.handleReady(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *Replica) stepRaft(m *pb.RaftMessage) {
@@ -437,7 +449,8 @@ func (r *Replica) handleReady() error {
 		}
 	}
 	r.rn.Advance(rd)
-	if done != nil && len(done.changes) > 0 {
+	if !rd.Snapshot.IsEmpty() || done != nil && len(done.changes) > 0 {
+		r.rn.SetMembers(raftMembers(r.Descriptor()))
 		r.rn.Beat() // so that the others apply it, too, without delay
 	}
 	r.releaseReads(rd.ReadStates)
@@ -514,7 +527,7 @@ func (r *Replica) apply(b storage.Batch, entries []raft.Entry) (*application, er
 		}
 		group := state.NewBatch()
 		if cmd.Change != nil {
-			ok, err := stageChange(group, desc, cmd.Change)
+			ok, err := r.stageChange(group, desc, cmd.Change)
 			if err != nil {
 				return nil, fmt.Errorf("change range at index %d: %w", entry.Index, err)
 			}
@@ -547,6 +560,7 @@ func (r *Replica) apply(b storage.Batch, entries []raft.Entry) (*application, er
 // finishApply makes known what apply has done.
 func (r *Replica) finishApply(a *application) error {
 	for _, c := range a.changes {
+		r.learnNodes(c.Range)
 		if c.SplitOff == nil {
 			r.desc.Store(c.Range)
 		} else if err := r.store.finishSplit(r, c.Range, c.SplitOff); err != nil {

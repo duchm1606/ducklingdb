@@ -4,15 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
+	pb "github.com/duchm1606/ducklingdb/internal/proto"
+	"github.com/duchm1606/ducklingdb/internal/rpc"
 )
 
 // process is one ducklingdb server, run as a real OS process so that it can be
@@ -41,8 +46,9 @@ func (p *process) kill() {
 	}
 }
 
-// Kill every node in turn with SIGKILL, twice, so that each one leads, dies,
-// catches up and is read back from disk. No acknowledged row may be lost.
+// Kill every node in turn with SIGKILL, twice, so that each one leads, dies, catches up and
+// is read back from disk. Then lose one of them for good, and have a new one take its place.
+// No acknowledged row may be lost.
 func TestClusterSurvivesKillingEveryNode(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts real processes")
@@ -53,43 +59,31 @@ func TestClusterSurvivesKillingEveryNode(t *testing.T) {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 
-	free, listeners := make([]string, 6), make([]net.Listener, 6)
-	for i := range free {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		free[i] = l.Addr().String()
-		listeners[i] = l
-	}
-	for _, l := range listeners { // not earlier, lest a port is handed out twice
-		l.Close()
-	}
-	addrs, sqlAddrs := free[:3], free[3:]
-	peers := strings.Join(addrs, ",")
-
-	nodes := make([]*process, 3)
-	for i := range nodes {
+	addrs, sqlAddrs := freeAddrs(t, 4), freeAddrs(t, 4)
+	var nodes []*process
+	start := func(join string) {
+		i := len(nodes)
 		log, err := os.Create(filepath.Join(dir, fmt.Sprintf("node%d.log", i+1)))
 		if err != nil {
 			t.Fatal(err)
 		}
-		args := []string{bin, "start", "--addr", addrs[i], "--sql-addr", sqlAddrs[i], "--data", filepath.Join(dir, fmt.Sprintf("data%d", i+1)), "--peers", peers}
-		if i > 0 {
-			args = append(args, "--join", addrs[0])
-		}
-		nodes[i] = &process{t: t, args: args, log: log}
-		nodes[i].start()
+		node := &process{t: t, log: log, args: []string{bin, "start", "--addr", addrs[i], "--sql-addr", sqlAddrs[i],
+			"--data", filepath.Join(dir, fmt.Sprintf("data%d", i+1)), "--join", join, "--dead-after", "1s"}}
+		node.start()
+		nodes = append(nodes, node)
 		t.Cleanup(func() {
-			nodes[i].kill()
+			node.kill()
 			log.Close()
 			if t.Failed() {
 				out, _ := os.ReadFile(log.Name())
 				t.Logf("node %d log:\n%s", i+1, out[max(0, len(out)-3000):])
 			}
 		})
-		waitForPort(t, addrs[i])
 	}
+	start("")
+	start(addrs[0])
+	start(addrs[0])
+	waitForReplicas(t, addrs[2], 1, 2, 3)
 
 	cli := "postgres://test@" + strings.Join(sqlAddrs, ",") + "/test?sslmode=disable&connect_timeout=2"
 	mustExec(t, cli, "CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY, v TEXT)")
@@ -100,18 +94,54 @@ func TestClusterSurvivesKillingEveryNode(t *testing.T) {
 			mustExec(t, cli, fmt.Sprintf("INSERT INTO t VALUES (%d, 'x')", rows))
 		}
 	}
+	check := func(when string) {
+		t.Helper()
+		if got := len(mustExec(t, cli, "SELECT * FROM t")); got != rows {
+			t.Fatalf("%s: %d rows, want %d", when, got, rows)
+		}
+	}
 	insert(10)
+
+	// Whoever starts a node a second time by mistake must not harm the one that runs.
+	if out, err := exec.Command(nodes[0].args[0], nodes[0].args[1:]...).CombinedOutput(); err == nil || !strings.Contains(string(out), "in use") {
+		t.Fatalf("starting a node twice: %v\n%s", err, out)
+	}
+
 	for round := range 2 {
 		for i, node := range nodes {
 			node.kill()
 			insert(10)
-			if got := len(mustExec(t, cli, "SELECT * FROM t")); got != rows {
-				t.Fatalf("round %d, node %d down: %d rows, want %d", round+1, i+1, got, rows)
-			}
+			check(fmt.Sprintf("round %d, node %d down", round+1, i+1))
 			node.start()
 			waitForPort(t, addrs[i])
 		}
 	}
+
+	nodes[0].kill()
+	start(addrs[1])
+	waitForReplicas(t, addrs[3], 2, 3, 4)
+	nodes[1].kill()
+	insert(10)
+	check("nodes 1 and 2 lost, node 4 added")
+}
+
+// freeAddrs returns addresses where nothing is listening. Their ports are not among those
+// that the system gives to connections, or one of them could take it while a node is down.
+// Nor are they among the ones that the tests of package server use.
+func freeAddrs(t *testing.T, n int) (addrs []string) {
+	t.Helper()
+	for range 100 {
+		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", 30000+rand.IntN(2000)))
+		if err != nil {
+			continue
+		}
+		defer l.Close() // not earlier, lest a port is taken twice
+		if addrs = append(addrs, l.Addr().String()); len(addrs) == n {
+			return addrs
+		}
+	}
+	t.Fatal("no ports are free")
+	return nil
 }
 
 func waitForPort(t *testing.T, addr string) {
@@ -123,6 +153,39 @@ func waitForPort(t *testing.T, addr string) {
 		}
 	}
 	t.Fatalf("nothing is listening on %s", addr)
+}
+
+// waitForReplicas waits until the node at addr says that all ranges are on exactly these
+// nodes.
+func waitForReplicas(t *testing.T, addr string, nodes ...int32) {
+	t.Helper()
+	conns := rpc.NewContext(nil)
+	defer conns.Close()
+	conn, err := conns.GRPCDialNode(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st *pb.StatusResponse
+	for deadline := time.Now().Add(40 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		st, err = pb.NewInternalClient(conn).Status(ctx, &pb.StatusRequest{})
+		cancel()
+		done := err == nil && len(st.Ranges) > 0
+		for _, r := range st.GetRanges() {
+			var on []int32
+			for _, m := range r.Replicas {
+				if !m.Learner {
+					on = append(on, m.NodeId)
+				}
+			}
+			slices.Sort(on)
+			done = done && slices.Equal(on, nodes)
+		}
+		if done {
+			return
+		}
+	}
+	t.Fatalf("the ranges are not on nodes %v: %v, %v", nodes, st, err)
 }
 
 // mustExec runs sql on the first node that answers until the cluster accepts it.

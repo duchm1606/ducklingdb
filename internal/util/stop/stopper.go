@@ -1,44 +1,44 @@
 package stop
 
-import "sync"
+import (
+	"context"
+	"sync"
+)
 
+// Stopper ends the background work of a node.
 type Stopper struct {
-	mu      sync.Mutex
-	wg      sync.WaitGroup
-	stopped chan struct{}
-	once    sync.Once
+	mu     sync.Mutex
+	wg     sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 func NewStopper() *Stopper {
-	return &Stopper{
-		stopped: make(chan struct{}),
-	}
+	s := &Stopper{}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	return s
 }
 
+// RunWorker runs f in the background, unless the stopper has stopped. f must return soon
+// after that.
 func (s *Stopper) RunWorker(f func()) {
 	s.mu.Lock()
-	select {
-	case <-s.stopped:
-		s.mu.Unlock()
-		return
-	default:
+	defer s.mu.Unlock()
+	if s.ctx.Err() == nil {
+		s.wg.Go(f)
 	}
-	s.wg.Add(1)
-	s.mu.Unlock()
-
-	go func() {
-		defer s.wg.Done()
-		f()
-	}()
 }
 
-func (s *Stopper) ShouldStop() <-chan struct{} {
-	return s.stopped
-}
+// Context ends when the stopper stops.
+func (s *Stopper) Context() context.Context { return s.ctx }
 
+// ShouldStop is closed when the stopper stops.
+func (s *Stopper) ShouldStop() <-chan struct{} { return s.ctx.Done() }
+
+// Stop tells all workers to end, and waits until they have.
 func (s *Stopper) Stop() {
-	s.once.Do(func() {
-		close(s.stopped)
-	})
+	s.mu.Lock()
+	s.cancel()
+	s.mu.Unlock()
 	s.wg.Wait()
 }

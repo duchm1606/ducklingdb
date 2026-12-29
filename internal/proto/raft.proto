@@ -37,6 +37,8 @@ message RaftMessage {
   uint64 read_seq    = 13; // ReadIndex request being confirmed (MsgHeartbeat, echoed in its response)
   Timestamp clock    = 14; // sender's clock, see kvserver.Store.HandleRaftMessages
   int32  from_node   = 15;
+  int32  to_node     = 16; // another node may have taken over the address
+  bool   transfer    = 17; // the leader has asked for this election (MsgVote)
 }
 
 // RaftMessageBatch is everything one node has to tell another at the moment.

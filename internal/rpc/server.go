@@ -17,7 +17,8 @@ type Server struct {
 	listener   net.Listener
 }
 
-func NewServer(addr string) (*Server, error) {
+// NewServer listens at addr. It refuses calls from members of clusters other than this one.
+func NewServer(addr string, cluster []byte) (*Server, error) {
 	lis, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
@@ -26,6 +27,8 @@ func NewServer(addr string) (*Server, error) {
 		grpcServer: grpc.NewServer(
 			grpc.MaxRecvMsgSize(MaxMessageBytes),
 			grpc.MaxSendMsgSize(MaxMessageBytes),
+			grpc.UnaryInterceptor(membership(cluster).unary),
+			grpc.StreamInterceptor(membership(cluster).stream),
 		),
 		listener: lis,
 	}, nil
@@ -45,4 +48,5 @@ func (s *Server) Start() {
 
 func (s *Server) Stop() {
 	s.grpcServer.GracefulStop()
+	s.listener.Close() // the line above only does that after Start
 }

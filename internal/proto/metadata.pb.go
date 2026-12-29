@@ -21,6 +21,55 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type NodeStatus_State int32
+
+const (
+	NodeStatus_LIVE   NodeStatus_State = 0
+	NodeStatus_SILENT NodeStatus_State = 1 // not heard from lately
+	NodeStatus_DEAD   NodeStatus_State = 2 // silent for so long that its replicas are being replaced
+)
+
+// Enum value maps for NodeStatus_State.
+var (
+	NodeStatus_State_name = map[int32]string{
+		0: "LIVE",
+		1: "SILENT",
+		2: "DEAD",
+	}
+	NodeStatus_State_value = map[string]int32{
+		"LIVE":   0,
+		"SILENT": 1,
+		"DEAD":   2,
+	}
+)
+
+func (x NodeStatus_State) Enum() *NodeStatus_State {
+	p := new(NodeStatus_State)
+	*p = x
+	return p
+}
+
+func (x NodeStatus_State) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (NodeStatus_State) Descriptor() protoreflect.EnumDescriptor {
+	return file_internal_proto_metadata_proto_enumTypes[0].Descriptor()
+}
+
+func (NodeStatus_State) Type() protoreflect.EnumType {
+	return &file_internal_proto_metadata_proto_enumTypes[0]
+}
+
+func (x NodeStatus_State) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use NodeStatus_State.Descriptor instead.
+func (NodeStatus_State) EnumDescriptor() ([]byte, []int) {
+	return file_internal_proto_metadata_proto_rawDescGZIP(), []int{2, 0}
+}
+
 // NodeDescriptor describes a single DucklingDB node. Gossiped to all
 // nodes so every member knows how to reach every other member.
 type NodeDescriptor struct {
@@ -83,6 +132,128 @@ func (x *NodeDescriptor) GetAttrs() map[string]string {
 	return nil
 }
 
+// NodeIdentity says who a node is. It gets it once, and keeps it with its data.
+type NodeIdentity struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        int32                  `protobuf:"varint,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	ClusterId     []byte                 `protobuf:"bytes,2,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"` // 16 random bytes
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodeIdentity) Reset() {
+	*x = NodeIdentity{}
+	mi := &file_internal_proto_metadata_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeIdentity) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeIdentity) ProtoMessage() {}
+
+func (x *NodeIdentity) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_metadata_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeIdentity.ProtoReflect.Descriptor instead.
+func (*NodeIdentity) Descriptor() ([]byte, []int) {
+	return file_internal_proto_metadata_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *NodeIdentity) GetNodeId() int32 {
+	if x != nil {
+		return x.NodeId
+	}
+	return 0
+}
+
+func (x *NodeIdentity) GetClusterId() []byte {
+	if x != nil {
+		return x.ClusterId
+	}
+	return nil
+}
+
+// NodeStatus is what is known about a node.
+type NodeStatus struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        int32                  `protobuf:"varint,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Address       string                 `protobuf:"bytes,2,opt,name=address,proto3" json:"address,omitempty"`
+	State         NodeStatus_State       `protobuf:"varint,3,opt,name=state,proto3,enum=ducklingdb.proto.NodeStatus_State" json:"state,omitempty"`
+	Load          *StoreCapacity         `protobuf:"bytes,4,opt,name=load,proto3" json:"load,omitempty"` // what it said last
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodeStatus) Reset() {
+	*x = NodeStatus{}
+	mi := &file_internal_proto_metadata_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeStatus) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeStatus) ProtoMessage() {}
+
+func (x *NodeStatus) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_metadata_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeStatus.ProtoReflect.Descriptor instead.
+func (*NodeStatus) Descriptor() ([]byte, []int) {
+	return file_internal_proto_metadata_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *NodeStatus) GetNodeId() int32 {
+	if x != nil {
+		return x.NodeId
+	}
+	return 0
+}
+
+func (x *NodeStatus) GetAddress() string {
+	if x != nil {
+		return x.Address
+	}
+	return ""
+}
+
+func (x *NodeStatus) GetState() NodeStatus_State {
+	if x != nil {
+		return x.State
+	}
+	return NodeStatus_LIVE
+}
+
+func (x *NodeStatus) GetLoad() *StoreCapacity {
+	if x != nil {
+		return x.Load
+	}
+	return nil
+}
+
 // ReplicaDescriptor says that a node has a copy of a range.
 type ReplicaDescriptor struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
@@ -90,14 +261,16 @@ type ReplicaDescriptor struct {
 	// Identifies the replica in the range's Raft group. It is never used again, so a
 	// node that leaves the range and comes back is a new member, one that has not made
 	// any promises yet.
-	ReplicaId     uint64 `protobuf:"varint,2,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`
+	ReplicaId uint64 `protobuf:"varint,2,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`
+	// A learner gets all data, but does not count when it comes to a quorum.
+	Learner       bool `protobuf:"varint,3,opt,name=learner,proto3" json:"learner,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ReplicaDescriptor) Reset() {
 	*x = ReplicaDescriptor{}
-	mi := &file_internal_proto_metadata_proto_msgTypes[1]
+	mi := &file_internal_proto_metadata_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -109,7 +282,7 @@ func (x *ReplicaDescriptor) String() string {
 func (*ReplicaDescriptor) ProtoMessage() {}
 
 func (x *ReplicaDescriptor) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_metadata_proto_msgTypes[1]
+	mi := &file_internal_proto_metadata_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -122,7 +295,7 @@ func (x *ReplicaDescriptor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicaDescriptor.ProtoReflect.Descriptor instead.
 func (*ReplicaDescriptor) Descriptor() ([]byte, []int) {
-	return file_internal_proto_metadata_proto_rawDescGZIP(), []int{1}
+	return file_internal_proto_metadata_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *ReplicaDescriptor) GetNodeId() int32 {
@@ -137,6 +310,13 @@ func (x *ReplicaDescriptor) GetReplicaId() uint64 {
 		return x.ReplicaId
 	}
 	return 0
+}
+
+func (x *ReplicaDescriptor) GetLearner() bool {
+	if x != nil {
+		return x.Learner
+	}
+	return false
 }
 
 // RangeDescriptor says which part of the keyspace a range holds and who has copies.
@@ -160,7 +340,7 @@ type RangeDescriptor struct {
 
 func (x *RangeDescriptor) Reset() {
 	*x = RangeDescriptor{}
-	mi := &file_internal_proto_metadata_proto_msgTypes[2]
+	mi := &file_internal_proto_metadata_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -172,7 +352,7 @@ func (x *RangeDescriptor) String() string {
 func (*RangeDescriptor) ProtoMessage() {}
 
 func (x *RangeDescriptor) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_metadata_proto_msgTypes[2]
+	mi := &file_internal_proto_metadata_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -185,7 +365,7 @@ func (x *RangeDescriptor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RangeDescriptor.ProtoReflect.Descriptor instead.
 func (*RangeDescriptor) Descriptor() ([]byte, []int) {
-	return file_internal_proto_metadata_proto_rawDescGZIP(), []int{2}
+	return file_internal_proto_metadata_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *RangeDescriptor) GetRangeId() int64 {
@@ -230,20 +410,18 @@ func (x *RangeDescriptor) GetGeneration() int64 {
 	return 0
 }
 
-// StoreCapacity summarizes a store's resource usage. Gossiped
-// periodically for the allocator (M4) to make placement decisions.
+// StoreCapacity says how much a store has to do.
 type StoreCapacity struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	TotalBytes    int64                  `protobuf:"varint,1,opt,name=total_bytes,json=totalBytes,proto3" json:"total_bytes,omitempty"`
-	UsedBytes     int64                  `protobuf:"varint,2,opt,name=used_bytes,json=usedBytes,proto3" json:"used_bytes,omitempty"`
-	RangeCount    int32                  `protobuf:"varint,3,opt,name=range_count,json=rangeCount,proto3" json:"range_count,omitempty"`
+	Ranges        int32                  `protobuf:"varint,1,opt,name=ranges,proto3" json:"ranges,omitempty"` // of which it has a replica
+	Leads         int32                  `protobuf:"varint,2,opt,name=leads,proto3" json:"leads,omitempty"`   // those of them that it leads
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StoreCapacity) Reset() {
 	*x = StoreCapacity{}
-	mi := &file_internal_proto_metadata_proto_msgTypes[3]
+	mi := &file_internal_proto_metadata_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -255,7 +433,7 @@ func (x *StoreCapacity) String() string {
 func (*StoreCapacity) ProtoMessage() {}
 
 func (x *StoreCapacity) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_metadata_proto_msgTypes[3]
+	mi := &file_internal_proto_metadata_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -268,32 +446,25 @@ func (x *StoreCapacity) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StoreCapacity.ProtoReflect.Descriptor instead.
 func (*StoreCapacity) Descriptor() ([]byte, []int) {
-	return file_internal_proto_metadata_proto_rawDescGZIP(), []int{3}
+	return file_internal_proto_metadata_proto_rawDescGZIP(), []int{5}
 }
 
-func (x *StoreCapacity) GetTotalBytes() int64 {
+func (x *StoreCapacity) GetRanges() int32 {
 	if x != nil {
-		return x.TotalBytes
+		return x.Ranges
 	}
 	return 0
 }
 
-func (x *StoreCapacity) GetUsedBytes() int64 {
+func (x *StoreCapacity) GetLeads() int32 {
 	if x != nil {
-		return x.UsedBytes
+		return x.Leads
 	}
 	return 0
 }
 
-func (x *StoreCapacity) GetRangeCount() int32 {
-	if x != nil {
-		return x.RangeCount
-	}
-	return 0
-}
-
-// StoreDescriptor describes a single store (one engine instance).
-// Each node has exactly one store in DucklingDB.
+// StoreDescriptor describes a single store (one engine instance). It is gossiped
+// periodically. Each node has exactly one store in DucklingDB.
 type StoreDescriptor struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	StoreId       int32                  `protobuf:"varint,1,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`
@@ -305,7 +476,7 @@ type StoreDescriptor struct {
 
 func (x *StoreDescriptor) Reset() {
 	*x = StoreDescriptor{}
-	mi := &file_internal_proto_metadata_proto_msgTypes[4]
+	mi := &file_internal_proto_metadata_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -317,7 +488,7 @@ func (x *StoreDescriptor) String() string {
 func (*StoreDescriptor) ProtoMessage() {}
 
 func (x *StoreDescriptor) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_metadata_proto_msgTypes[4]
+	mi := &file_internal_proto_metadata_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -330,7 +501,7 @@ func (x *StoreDescriptor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StoreDescriptor.ProtoReflect.Descriptor instead.
 func (*StoreDescriptor) Descriptor() ([]byte, []int) {
-	return file_internal_proto_metadata_proto_rawDescGZIP(), []int{4}
+	return file_internal_proto_metadata_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *StoreDescriptor) GetStoreId() int32 {
@@ -366,11 +537,27 @@ const file_internal_proto_metadata_proto_rawDesc = "" +
 	"\n" +
 	"AttrsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"K\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"F\n" +
+	"\fNodeIdentity\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\x05R\x06nodeId\x12\x1d\n" +
+	"\n" +
+	"cluster_id\x18\x02 \x01(\fR\tclusterId\"\xd7\x01\n" +
+	"\n" +
+	"NodeStatus\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\x05R\x06nodeId\x12\x18\n" +
+	"\aaddress\x18\x02 \x01(\tR\aaddress\x128\n" +
+	"\x05state\x18\x03 \x01(\x0e2\".ducklingdb.proto.NodeStatus.StateR\x05state\x123\n" +
+	"\x04load\x18\x04 \x01(\v2\x1f.ducklingdb.proto.StoreCapacityR\x04load\"'\n" +
+	"\x05State\x12\b\n" +
+	"\x04LIVE\x10\x00\x12\n" +
+	"\n" +
+	"\x06SILENT\x10\x01\x12\b\n" +
+	"\x04DEAD\x10\x02\"e\n" +
 	"\x11ReplicaDescriptor\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\x05R\x06nodeId\x12\x1d\n" +
 	"\n" +
-	"replica_id\x18\x02 \x01(\x04R\treplicaId\"\xeb\x01\n" +
+	"replica_id\x18\x02 \x01(\x04R\treplicaId\x12\x18\n" +
+	"\alearner\x18\x03 \x01(\bR\alearner\"\xeb\x01\n" +
 	"\x0fRangeDescriptor\x12\x19\n" +
 	"\brange_id\x18\x01 \x01(\x03R\arangeId\x12\x1b\n" +
 	"\tstart_key\x18\x02 \x01(\fR\bstartKey\x12\x17\n" +
@@ -379,14 +566,10 @@ const file_internal_proto_metadata_proto_rawDesc = "" +
 	"\x0fnext_replica_id\x18\x05 \x01(\x04R\rnextReplicaId\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x06 \x01(\x03R\n" +
-	"generation\"p\n" +
-	"\rStoreCapacity\x12\x1f\n" +
-	"\vtotal_bytes\x18\x01 \x01(\x03R\n" +
-	"totalBytes\x12\x1d\n" +
-	"\n" +
-	"used_bytes\x18\x02 \x01(\x03R\tusedBytes\x12\x1f\n" +
-	"\vrange_count\x18\x03 \x01(\x05R\n" +
-	"rangeCount\"\x82\x01\n" +
+	"generation\"=\n" +
+	"\rStoreCapacity\x12\x16\n" +
+	"\x06ranges\x18\x01 \x01(\x05R\x06ranges\x12\x14\n" +
+	"\x05leads\x18\x02 \x01(\x05R\x05leads\"\x82\x01\n" +
 	"\x0fStoreDescriptor\x12\x19\n" +
 	"\bstore_id\x18\x01 \x01(\x05R\astoreId\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\x05R\x06nodeId\x12;\n" +
@@ -404,24 +587,30 @@ func file_internal_proto_metadata_proto_rawDescGZIP() []byte {
 	return file_internal_proto_metadata_proto_rawDescData
 }
 
-var file_internal_proto_metadata_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
+var file_internal_proto_metadata_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_internal_proto_metadata_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_internal_proto_metadata_proto_goTypes = []any{
-	(*NodeDescriptor)(nil),    // 0: ducklingdb.proto.NodeDescriptor
-	(*ReplicaDescriptor)(nil), // 1: ducklingdb.proto.ReplicaDescriptor
-	(*RangeDescriptor)(nil),   // 2: ducklingdb.proto.RangeDescriptor
-	(*StoreCapacity)(nil),     // 3: ducklingdb.proto.StoreCapacity
-	(*StoreDescriptor)(nil),   // 4: ducklingdb.proto.StoreDescriptor
-	nil,                       // 5: ducklingdb.proto.NodeDescriptor.AttrsEntry
+	(NodeStatus_State)(0),     // 0: ducklingdb.proto.NodeStatus.State
+	(*NodeDescriptor)(nil),    // 1: ducklingdb.proto.NodeDescriptor
+	(*NodeIdentity)(nil),      // 2: ducklingdb.proto.NodeIdentity
+	(*NodeStatus)(nil),        // 3: ducklingdb.proto.NodeStatus
+	(*ReplicaDescriptor)(nil), // 4: ducklingdb.proto.ReplicaDescriptor
+	(*RangeDescriptor)(nil),   // 5: ducklingdb.proto.RangeDescriptor
+	(*StoreCapacity)(nil),     // 6: ducklingdb.proto.StoreCapacity
+	(*StoreDescriptor)(nil),   // 7: ducklingdb.proto.StoreDescriptor
+	nil,                       // 8: ducklingdb.proto.NodeDescriptor.AttrsEntry
 }
 var file_internal_proto_metadata_proto_depIdxs = []int32{
-	5, // 0: ducklingdb.proto.NodeDescriptor.attrs:type_name -> ducklingdb.proto.NodeDescriptor.AttrsEntry
-	1, // 1: ducklingdb.proto.RangeDescriptor.replicas:type_name -> ducklingdb.proto.ReplicaDescriptor
-	3, // 2: ducklingdb.proto.StoreDescriptor.capacity:type_name -> ducklingdb.proto.StoreCapacity
-	3, // [3:3] is the sub-list for method output_type
-	3, // [3:3] is the sub-list for method input_type
-	3, // [3:3] is the sub-list for extension type_name
-	3, // [3:3] is the sub-list for extension extendee
-	0, // [0:3] is the sub-list for field type_name
+	8, // 0: ducklingdb.proto.NodeDescriptor.attrs:type_name -> ducklingdb.proto.NodeDescriptor.AttrsEntry
+	0, // 1: ducklingdb.proto.NodeStatus.state:type_name -> ducklingdb.proto.NodeStatus.State
+	6, // 2: ducklingdb.proto.NodeStatus.load:type_name -> ducklingdb.proto.StoreCapacity
+	4, // 3: ducklingdb.proto.RangeDescriptor.replicas:type_name -> ducklingdb.proto.ReplicaDescriptor
+	6, // 4: ducklingdb.proto.StoreDescriptor.capacity:type_name -> ducklingdb.proto.StoreCapacity
+	5, // [5:5] is the sub-list for method output_type
+	5, // [5:5] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_internal_proto_metadata_proto_init() }
@@ -434,13 +623,14 @@ func file_internal_proto_metadata_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_proto_metadata_proto_rawDesc), len(file_internal_proto_metadata_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   6,
+			NumEnums:      1,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
 		GoTypes:           file_internal_proto_metadata_proto_goTypes,
 		DependencyIndexes: file_internal_proto_metadata_proto_depIdxs,
+		EnumInfos:         file_internal_proto_metadata_proto_enumTypes,
 		MessageInfos:      file_internal_proto_metadata_proto_msgTypes,
 	}.Build()
 	File_internal_proto_metadata_proto = out.File

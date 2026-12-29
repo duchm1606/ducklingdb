@@ -633,6 +633,9 @@ func TestLostAnswersAndStragglers(t *testing.T) {
 			})
 		}
 		wg.Wait()
+		for _, db := range dbs {
+			db.WaitForCleanup() // which can leave stragglers, too
+		}
 		stragglers.Wait()
 		sum := 0
 		reader := c.Node(1).DB.Begin(serializable)
@@ -672,6 +675,20 @@ func TestHistoryIsSerializable(t *testing.T) {
 			}
 		})
 	})
+	t.Run("moves meanwhile", func(t *testing.T) {
+		t.Parallel()
+		c := newSpreadCluster(t, "list3")
+		c.AddNode()
+		checkHistory(t, c, 400, func() {
+			// In the end neither of the two ranges has a replica where it was at first.
+			for _, m := range []struct {
+				rangeID  int64
+				from, to int32
+			}{{100, 1, 4}, {1, 2, 4}, {100, 2, 1}, {1, 1, 2}, {100, 3, 2}, {1, 3, 1}} {
+				c.MoveReplica(m.rangeID, m.from, m.to)
+			}
+		})
+	})
 }
 
 func checkHistory(t *testing.T, c *kvtest.Cluster, numTxns int, meanwhile func()) {
@@ -681,6 +698,10 @@ func checkHistory(t *testing.T, c *kvtest.Cluster, numTxns int, meanwhile func()
 		writes          []int
 		began, finished time.Time
 	}
+	// Who loses starts over, with no limit to how often. On a slow machine that can take a
+	// while with so many clients for so few keys.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
 	logs := make([]txnLog, numTxns)
 	var next atomic.Int64
 	var wg sync.WaitGroup
@@ -689,8 +710,10 @@ func checkHistory(t *testing.T, c *kvtest.Cluster, numTxns int, meanwhile func()
 		wg.Go(func() {
 			for i := int(next.Add(1)) - 1; i < numTxns; i = int(next.Add(1)) - 1 {
 				chosen := rand.Perm(numKeys)
-				before := time.Now()
-				err := db.Run(testContext(t), serializable, func(ctx context.Context, txn *txncoord.Txn) error {
+				start := time.Now()
+				before, attempts := start, 0
+				err := db.Run(ctx, serializable, func(ctx context.Context, txn *txncoord.Txn) error {
+					attempts++
 					// Reads three lists, and appends to one or two of them.
 					entry := txnLog{reads: map[int]string{}, writes: chosen[:1+i%2], began: before}
 					before = time.Now() // the next attempt will begin later
@@ -712,7 +735,7 @@ func checkHistory(t *testing.T, c *kvtest.Cluster, numTxns int, meanwhile func()
 					return nil
 				})
 				if err != nil {
-					t.Error(err)
+					t.Errorf("transaction %d failed in attempt %d, which began after %v: %v", i, attempts, before.Sub(start), err)
 				}
 				logs[i].finished = time.Now()
 			}
@@ -720,6 +743,9 @@ func checkHistory(t *testing.T, c *kvtest.Cluster, numTxns int, meanwhile func()
 	}
 	meanwhile()
 	wg.Wait()
+	if t.Failed() {
+		return // what follows is only true of transactions that have committed
+	}
 
 	after := make([]map[int]bool, numTxns) // after[a][b]: b must come after a
 	for i := range after {

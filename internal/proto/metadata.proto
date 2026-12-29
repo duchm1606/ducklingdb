@@ -12,6 +12,25 @@ message NodeDescriptor {
   map<string, string> attrs = 3;   // locality labels, custom tags
 }
 
+// NodeIdentity says who a node is. It gets it once, and keeps it with its data.
+message NodeIdentity {
+  int32 node_id = 1;
+  bytes cluster_id = 2;  // 16 random bytes
+}
+
+// NodeStatus is what is known about a node.
+message NodeStatus {
+  int32 node_id = 1;
+  string address = 2;
+  enum State {
+    LIVE = 0;
+    SILENT = 1;  // not heard from lately
+    DEAD = 2;    // silent for so long that its replicas are being replaced
+  }
+  State state = 3;
+  StoreCapacity load = 4;  // what it said last
+}
+
 // ReplicaDescriptor says that a node has a copy of a range.
 message ReplicaDescriptor {
   int32 node_id = 1;
@@ -19,6 +38,8 @@ message ReplicaDescriptor {
   // node that leaves the range and comes back is a new member, one that has not made
   // any promises yet.
   uint64 replica_id = 2;
+  // A learner gets all data, but does not count when it comes to a quorum.
+  bool learner = 3;
 }
 
 // RangeDescriptor says which part of the keyspace a range holds and who has copies.
@@ -37,16 +58,14 @@ message RangeDescriptor {
   int64 generation = 6;
 }
 
-// StoreCapacity summarizes a store's resource usage. Gossiped
-// periodically for the allocator (M4) to make placement decisions.
+// StoreCapacity says how much a store has to do.
 message StoreCapacity {
-  int64 total_bytes = 1;
-  int64 used_bytes = 2;
-  int32 range_count = 3;
+  int32 ranges = 1; // of which it has a replica
+  int32 leads = 2;  // those of them that it leads
 }
 
-// StoreDescriptor describes a single store (one engine instance).
-// Each node has exactly one store in DucklingDB.
+// StoreDescriptor describes a single store (one engine instance). It is gossiped
+// periodically. Each node has exactly one store in DucklingDB.
 message StoreDescriptor {
   int32 store_id = 1;
   int32 node_id = 2;

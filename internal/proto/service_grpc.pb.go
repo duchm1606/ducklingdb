@@ -22,6 +22,7 @@ const (
 	Internal_Batch_FullMethodName          = "/ducklingdb.proto.Internal/Batch"
 	Internal_Heartbeat_FullMethodName      = "/ducklingdb.proto.Internal/Heartbeat"
 	Internal_AllocateNodeID_FullMethodName = "/ducklingdb.proto.Internal/AllocateNodeID"
+	Internal_Status_FullMethodName         = "/ducklingdb.proto.Internal/Status"
 )
 
 // InternalClient is the client API for Internal service.
@@ -37,9 +38,10 @@ type InternalClient interface {
 	// Heartbeat is a lightweight ping/pong used for liveness detection
 	// and clock offset measurement between peers.
 	Heartbeat(ctx context.Context, in *PingRequest, opts ...grpc.CallOption) (*PingResponse, error)
-	// AllocateNodeID is called by a joining node to obtain a unique NodeID
-	// and learn the cluster's identity. Only bootstrap nodes handle this.
-	AllocateNodeID(ctx context.Context, in *AllocateNodeIDRequest, opts ...grpc.CallOption) (*AllocateNodeIDResponse, error)
+	// AllocateNodeID makes the caller a new member of the cluster. Any member can be asked.
+	AllocateNodeID(ctx context.Context, in *AllocateNodeIDRequest, opts ...grpc.CallOption) (*NodeIdentity, error)
+	// Status describes the cluster the way the receiving node sees it.
+	Status(ctx context.Context, in *StatusRequest, opts ...grpc.CallOption) (*StatusResponse, error)
 }
 
 type internalClient struct {
@@ -70,10 +72,20 @@ func (c *internalClient) Heartbeat(ctx context.Context, in *PingRequest, opts ..
 	return out, nil
 }
 
-func (c *internalClient) AllocateNodeID(ctx context.Context, in *AllocateNodeIDRequest, opts ...grpc.CallOption) (*AllocateNodeIDResponse, error) {
+func (c *internalClient) AllocateNodeID(ctx context.Context, in *AllocateNodeIDRequest, opts ...grpc.CallOption) (*NodeIdentity, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(AllocateNodeIDResponse)
+	out := new(NodeIdentity)
 	err := c.cc.Invoke(ctx, Internal_AllocateNodeID_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *internalClient) Status(ctx context.Context, in *StatusRequest, opts ...grpc.CallOption) (*StatusResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StatusResponse)
+	err := c.cc.Invoke(ctx, Internal_Status_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -93,9 +105,10 @@ type InternalServer interface {
 	// Heartbeat is a lightweight ping/pong used for liveness detection
 	// and clock offset measurement between peers.
 	Heartbeat(context.Context, *PingRequest) (*PingResponse, error)
-	// AllocateNodeID is called by a joining node to obtain a unique NodeID
-	// and learn the cluster's identity. Only bootstrap nodes handle this.
-	AllocateNodeID(context.Context, *AllocateNodeIDRequest) (*AllocateNodeIDResponse, error)
+	// AllocateNodeID makes the caller a new member of the cluster. Any member can be asked.
+	AllocateNodeID(context.Context, *AllocateNodeIDRequest) (*NodeIdentity, error)
+	// Status describes the cluster the way the receiving node sees it.
+	Status(context.Context, *StatusRequest) (*StatusResponse, error)
 	mustEmbedUnimplementedInternalServer()
 }
 
@@ -112,8 +125,11 @@ func (UnimplementedInternalServer) Batch(context.Context, *BatchRequest) (*Batch
 func (UnimplementedInternalServer) Heartbeat(context.Context, *PingRequest) (*PingResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Heartbeat not implemented")
 }
-func (UnimplementedInternalServer) AllocateNodeID(context.Context, *AllocateNodeIDRequest) (*AllocateNodeIDResponse, error) {
+func (UnimplementedInternalServer) AllocateNodeID(context.Context, *AllocateNodeIDRequest) (*NodeIdentity, error) {
 	return nil, status.Error(codes.Unimplemented, "method AllocateNodeID not implemented")
+}
+func (UnimplementedInternalServer) Status(context.Context, *StatusRequest) (*StatusResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Status not implemented")
 }
 func (UnimplementedInternalServer) mustEmbedUnimplementedInternalServer() {}
 func (UnimplementedInternalServer) testEmbeddedByValue()                  {}
@@ -190,6 +206,24 @@ func _Internal_AllocateNodeID_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Internal_Status_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(InternalServer).Status(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Internal_Status_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(InternalServer).Status(ctx, req.(*StatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Internal_ServiceDesc is the grpc.ServiceDesc for Internal service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -208,6 +242,10 @@ var Internal_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AllocateNodeID",
 			Handler:    _Internal_AllocateNodeID_Handler,
+		},
+		{
+			MethodName: "Status",
+			Handler:    _Internal_Status_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

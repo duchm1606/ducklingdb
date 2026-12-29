@@ -28,16 +28,20 @@ type progress struct {
 	readAcked uint64 // the newest ReadSeq it has echoed, which vouches for all before
 }
 
-// startProgress begins to track the other members, for a new leader.
-func (rn *RawNode) startProgress() {
-	rn.progress = make(map[uint64]*progress, len(rn.peers))
-	for _, id := range rn.peers {
-		if id != rn.id {
+// startProgress begins to track all other members that are not tracked yet.
+func (rn *RawNode) startProgress() (added []uint64) {
+	if rn.progress == nil {
+		rn.progress = make(map[uint64]*progress)
+	}
+	for id := range rn.members.all() {
+		if id != rn.id && rn.progress[id] == nil {
 			pr := &progress{active: true}
 			rn.probe(pr)
 			rn.progress[id] = pr
+			added = append(added, id)
 		}
 	}
+	return added
 }
 
 // probe begins to find out where a member's log ends. If nothing is known about it, the
@@ -123,6 +127,7 @@ func (rn *RawNode) handleAppResp(pr *progress, m Message) {
 	if pr.next <= rn.log.lastIndex() {
 		rn.sendAppend(m.From)
 	}
+	rn.maybeHandOver()
 }
 
 // StartSnapshot is how the host reacts to Ready.NeedSnapshot, after Advance. It returns
@@ -184,12 +189,16 @@ func (rn *RawNode) CompactableIndex() uint64 {
 
 // maybeAdvanceCommit commits what a quorum has.
 func (rn *RawNode) maybeAdvanceCommit() {
-	matches := []uint64{rn.log.lastIndex()}
-	for _, pr := range rn.progress {
-		matches = append(matches, pr.match)
+	var matches []uint64
+	for _, id := range rn.members.Voters {
+		if id == rn.id {
+			matches = append(matches, rn.log.lastIndex())
+		} else {
+			matches = append(matches, rn.progress[id].match)
+		}
 	}
 	slices.Sort(matches)
-	index := matches[len(matches)-rn.quorum()]
+	index := matches[(len(matches)-1)/2]
 	if index <= rn.log.committed {
 		return
 	}
@@ -206,32 +215,26 @@ func (rn *RawNode) maybeAdvanceCommit() {
 // checkQuorumActive steps down if less than a quorum has been heard from since the last
 // call. We may then be cut off from a majority that wants to elect another leader.
 func (rn *RawNode) checkQuorumActive() {
-	active := 1 // ourselves
+	rn.successor = none // it has had its chance
+	if !rn.members.quorum(func(id uint64) bool { return id == rn.id || rn.progress[id].active }) {
+		rn.becomeFollower(rn.term, none)
+		return
+	}
 	for _, pr := range rn.progress {
-		if pr.active {
-			active++
-		} else {
+		if !pr.active {
 			// Do not send it everything we get to replicate until it answers.
 			rn.probe(pr)
 			pr.paused = true
 		}
 		pr.active = false
 	}
-	if active < rn.quorum() {
-		rn.becomeFollower(rn.term, none)
-	}
 }
 
 // confirmReads releases, in order, every pending read a quorum has vouched for.
 func (rn *RawNode) confirmReads() {
 	for len(rn.pendingReads) > 0 {
-		acks := 1 // ourselves
-		for _, pr := range rn.progress {
-			if pr.readAcked >= rn.pendingReads[0].Seq {
-				acks++
-			}
-		}
-		if acks < rn.quorum() {
+		seq := rn.pendingReads[0].Seq
+		if !rn.members.quorum(func(id uint64) bool { return id == rn.id || rn.progress[id].readAcked >= seq }) {
 			return
 		}
 		rn.readStates = append(rn.readStates, rn.pendingReads[0])

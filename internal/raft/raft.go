@@ -3,6 +3,7 @@ package raft
 import (
 	"errors"
 	"math/rand"
+	"slices"
 )
 
 var (
@@ -36,11 +37,13 @@ type RawNode struct {
 	// votes tracks votes received when we are a candidate.
 	votes map[uint64]bool
 
-	leadID uint64
-	peers  []uint64
+	leadID  uint64
+	members Members
 
 	progress     map[uint64]*progress // of the other members; nil unless we lead
 	needSnapshot []uint64             // drained by Ready()
+	successor    uint64               // whom we are about to hand the leadership to; see TransferLeader
+	takeOver     bool                 // the leader wants us to take its place
 
 	// preVote runs an extra pre-election round (probe at term+1 without
 	// adopting it) before campaigning for real, so a partitioned node that
@@ -70,8 +73,9 @@ type RawNode struct {
 	err error // the storage has failed
 }
 
-// NewRawNode constructs a RawNode. peers must include the node's own id.
-func NewRawNode(id uint64, peers []uint64, storage *LogStorage) (*RawNode, error) {
+// NewRawNode constructs a RawNode. The members are those that result from the entries
+// applied so far.
+func NewRawNode(id uint64, members Members, storage *LogStorage) (*RawNode, error) {
 	hs, err := storage.InitialState()
 	if err != nil {
 		return nil, err
@@ -83,7 +87,7 @@ func NewRawNode(id uint64, peers []uint64, storage *LogStorage) (*RawNode, error
 	rn := &RawNode{
 		id:              id,
 		state:           StateFollower,
-		peers:           peers,
+		members:         members,
 		preVote:         true,
 		checkQuorum:     true,
 		log:             newRaftLog(storage),
@@ -115,37 +119,35 @@ func (rn *RawNode) softState() *SoftState {
 	return &SoftState{Lead: rn.leadID, RaftState: rn.state}
 }
 
-// quorum returns the minimum number of votes needed to win an election.
-func (rn *RawNode) quorum() int { return len(rn.peers)/2 + 1 }
-
 // send appends msg to the outbound queue (msg.From is always set to rn.id).
 func (rn *RawNode) send(m Message) {
 	m.From = rn.id
 	rn.msgs = append(rn.msgs, m)
 }
 
-// bcastRequestVote sends MsgVote to all peers.
-func (rn *RawNode) bcastRequestVote() {
-	for _, id := range rn.peers {
+// bcastRequestVote sends MsgVote to all voters.
+func (rn *RawNode) bcastRequestVote(transfer bool) {
+	for _, id := range rn.members.Voters {
 		if id == rn.id {
 			continue
 		}
 		rn.send(Message{
-			Type:    MsgVote,
-			To:      id,
-			Term:    rn.term,
-			Index:   rn.log.lastIndex(),
-			LogTerm: rn.log.lastTerm(),
+			Type:     MsgVote,
+			To:       id,
+			Term:     rn.term,
+			Index:    rn.log.lastIndex(),
+			LogTerm:  rn.log.lastTerm(),
+			Transfer: transfer,
 		})
 	}
 }
 
-// bcastPreVote sends MsgPreVote to all peers. The probe carries term+1 — the
+// bcastPreVote sends MsgPreVote to all voters. The probe carries term+1 — the
 // term we *would* campaign at — but we do NOT adopt it: rn.term is unchanged
 // until a pre-vote quorum promotes us to a real candidate. That is the whole
 // point of PreVote: a probe must not move anyone's term.
 func (rn *RawNode) bcastPreVote() {
-	for _, id := range rn.peers {
+	for _, id := range rn.members.Voters {
 		if id == rn.id {
 			continue
 		}
@@ -187,12 +189,14 @@ func (rn *RawNode) becomeFollower(term, lead uint64) {
 	rn.state = StateFollower
 	if term != rn.term {
 		rn.votedFor = none
+		rn.takeOver = false
 	}
 	rn.term = term
 	rn.leadID = lead
 	rn.votes = nil
 	rn.progress = nil
 	rn.needSnapshot = nil
+	rn.successor = none
 	rn.pendingReads = nil
 	rn.readStates = nil
 	rn.electionElapsed = 0
@@ -249,25 +253,35 @@ func (rn *RawNode) CampaignSoon(ticks int) {
 // hup starts a fresh campaign in response to an election timeout. With preVote
 // enabled it begins with a pre-election; without it, it campaigns directly.
 func (rn *RawNode) hup() {
-	if rn.state == StateLeader {
-		return
+	switch {
+	case rn.state == StateLeader:
+	case rn.mayCampaign():
+		rn.campaign(rn.preVote, false)
+	default:
+		rn.leadID = none // that much is true: we have not heard from it
 	}
-	rn.campaign(rn.preVote)
+}
+
+// mayCampaign reports whether this node can become leader. It has to be a voter, as far
+// as it knows. And all it knows to be committed must be applied, for it to know the
+// members well enough; see SetMembers.
+func (rn *RawNode) mayCampaign() bool {
+	return slices.Contains(rn.members.Voters, rn.id) && !rn.log.hasNextEntries() && !rn.log.hasPendingSnapshot()
 }
 
 // campaign transitions to (pre)candidate, records the self-vote, and either
 // wins immediately (a single-node cluster reaches quorum on its own vote) or
 // broadcasts the vote requests. Winning a pre-election recurses into the real
-// election.
-func (rn *RawNode) campaign(pre bool) {
+// election. transfer says that the leader has asked for it.
+func (rn *RawNode) campaign(pre, transfer bool) {
 	if pre {
 		rn.becomePreCandidate()
 	} else {
 		rn.becomeCandidate()
 	}
-	if rn.tallyVotes() >= rn.quorum() {
+	if rn.hasVotes() {
 		if pre {
-			rn.campaign(false)
+			rn.campaign(false, transfer)
 		} else {
 			rn.becomeLeader()
 		}
@@ -276,19 +290,13 @@ func (rn *RawNode) campaign(pre bool) {
 	if pre {
 		rn.bcastPreVote()
 	} else {
-		rn.bcastRequestVote()
+		rn.bcastRequestVote(transfer)
 	}
 }
 
-// tallyVotes counts the votes (or pre-votes) granted so far this election.
-func (rn *RawNode) tallyVotes() int {
-	granted := 0
-	for _, v := range rn.votes {
-		if v {
-			granted++
-		}
-	}
-	return granted
+// hasVotes reports whether a quorum has granted its votes (or pre-votes) in this election.
+func (rn *RawNode) hasVotes() bool {
+	return rn.members.quorum(func(id uint64) bool { return rn.votes[id] })
 }
 
 // canVote reports whether we may grant m (a MsgVote or MsgPreVote), ignoring
@@ -321,6 +329,11 @@ func voteRespType(t MessageType) MessageType {
 func (rn *RawNode) Tick() {
 	switch rn.state {
 	case StateFollower, StateCandidate, StatePreCandidate:
+		if rn.takeOver && rn.mayCampaign() {
+			rn.takeOver = false
+			rn.campaign(false, true)
+			return
+		}
 		rn.electionElapsed++
 		if rn.electionElapsed >= rn.electionTimeout {
 			rn.electionElapsed = 0
@@ -352,7 +365,8 @@ func (rn *RawNode) Step(m Message) error {
 	// cases must NOT move our term:
 	//
 	//   - A vote/pre-vote challenger while CheckQuorum's lease holds (we still
-	//     hear from a leader — electionElapsed < electionTimeout). Reacting is
+	//     hear from a leader — electionElapsed < electionTimeout), unless it is
+	//     the leader that wants the election. Reacting is
 	//     the disruption PreVote+CheckQuorum exist to prevent, so we ignore it
 	//     entirely: no term change, no step down, no response. The challenger
 	//     rejoins via the leader's next append, or after our lease expires.
@@ -360,7 +374,7 @@ func (rn *RawNode) Step(m Message) error {
 	//     and a *granted* PreVote response (it echoes our own probe term). The
 	//     higher term is adopted only when a pre-election is actually won.
 	if m.Term > rn.term {
-		if (m.Type == MsgVote || m.Type == MsgPreVote) &&
+		if (m.Type == MsgVote || m.Type == MsgPreVote) && !m.Transfer &&
 			rn.checkQuorum && rn.leadID != none && rn.electionElapsed < rn.electionTimeout {
 			return nil
 		}
@@ -426,7 +440,7 @@ func (rn *RawNode) Step(m Message) error {
 			return nil
 		}
 		rn.votes[m.From] = !m.Reject
-		if rn.tallyVotes() >= rn.quorum() {
+		if rn.hasVotes() {
 			rn.becomeLeader()
 		}
 
@@ -435,10 +449,14 @@ func (rn *RawNode) Step(m Message) error {
 			return nil
 		}
 		rn.votes[m.From] = !m.Reject
-		if rn.tallyVotes() >= rn.quorum() {
+		if rn.hasVotes() {
 			// The pre-election is won; now campaign for real (adopting term+1).
-			rn.campaign(false)
+			rn.campaign(false, false)
 		}
+
+	case MsgTimeoutNow:
+		// With the next tick. By then all that has come with this message is applied.
+		rn.takeOver = m.Term == rn.term && m.From == rn.leadID
 
 	case MsgProp:
 		if rn.state != StateLeader {
@@ -536,7 +554,7 @@ func (rn *RawNode) Step(m Message) error {
 //
 // Proposing several at once saves messages, and disk writes on every node.
 func (rn *RawNode) Propose(commands ...[]byte) (index, term uint64, err error) {
-	if rn.state != StateLeader {
+	if rn.state != StateLeader || rn.successor != none {
 		return 0, 0, ErrNotLeader
 	}
 	entries := make([]Entry, len(commands))
@@ -628,7 +646,8 @@ func (rn *RawNode) Ready() (Ready, error) {
 		rd.Snapshot = rn.log.pendingSnapshot
 	}
 	rd.Entries = rn.log.unstableEntries()
-	// The commit index need not survive a crash. The next leader works it out again.
+	// The commit index need not survive a crash, as the next leader works it out again.
+	// But what is written along with an entry does if the entry does; see SetMembers.
 	rd.MustSync = len(rd.Entries) > 0 || hs.Term != rn.prevHard.Term || hs.VotedFor != rn.prevHard.VotedFor
 	rd.Messages = rn.msgs
 	if rn.log.hasNextEntries() {

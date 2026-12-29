@@ -161,7 +161,7 @@ func (r *Replica) stageSnapshot(b storage.Batch, at raft.SnapshotMetadata) error
 		size += len(e.Key) + len(e.Value)
 	}
 	log.Printf("%s: installs a snapshot at index %d (%d bytes)", r, at.Index, size)
-	return stageDescriptor(b, r.incoming.desc)
+	return stageReplica(b, r.incoming.desc, r.store.NodeID)
 }
 
 // finishSnapshot is called once the snapshot is on disk.

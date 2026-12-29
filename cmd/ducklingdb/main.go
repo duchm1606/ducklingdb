@@ -4,16 +4,18 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
-	"github.com/duchm1606/ducklingdb/internal/gossip"
 	pb "github.com/duchm1606/ducklingdb/internal/proto"
 	"github.com/duchm1606/ducklingdb/internal/rpc"
 	"github.com/duchm1606/ducklingdb/internal/server"
@@ -41,18 +43,17 @@ func main() {
 
 func runStart(args []string) {
 	fs := flag.NewFlagSet("start", flag.ExitOnError)
-	addr := fs.String("addr", ":26257", "address to listen on for other nodes")
+	addr := fs.String("addr", ":26257", "address to listen on for other nodes; if they are on other machines, it has to name this one")
 	sqlAddr := fs.String("sql-addr", "", "address to listen on for PostgreSQL clients (default: 100 ports above --addr)")
 	dataDir := fs.String("data", "", "data directory (required)")
-	joinStr := fs.String("join", "", "comma-separated seed addresses to join an existing cluster")
-	peersStr := fs.String("peers", "", "comma-separated list of ALL cluster addresses (including self) for Raft")
-	statusInterval := fs.Duration("status-interval", 5*time.Second, "how often to print cluster status (0 = off)")
+	join := fs.String("join", "", "comma-separated addresses of nodes whose cluster this one is to join; without any, the first start founds a new cluster")
+	deadAfter := fs.Duration("dead-after", 30*time.Second, "how long a node may be silent until its replicas are replaced")
+	maxRangeBytes := fs.Int64("max-range-bytes", 64<<20, "size from which on a range is split; use the same on all nodes")
 	fs.Parse(args)
 
 	if *dataDir == "" {
 		log.Fatal("--data is required")
 	}
-
 	if *sqlAddr == "" {
 		var err error
 		if *sqlAddr, err = defaultSQLAddr(*addr); err != nil {
@@ -60,60 +61,22 @@ func runStart(args []string) {
 		}
 	}
 
-	joinAddrs := parseAddrs(*joinStr)
-	peerAddrs := parseAddrs(*peersStr)
-
 	n, err := server.NewNode(server.NodeConfig{
-		Addr:      *addr,
-		SQLAddr:   *sqlAddr,
-		DataDir:   *dataDir,
-		JoinAddrs: joinAddrs,
-		Peers:     peerAddrs,
+		Addr:          *addr,
+		SQLAddr:       *sqlAddr,
+		DataDir:       *dataDir,
+		JoinAddrs:     parseAddrs(*join),
+		DeadAfter:     *deadAfter,
+		MaxRangeBytes: *maxRangeBytes,
 	})
 	if err != nil {
-		log.Fatalf("init node: %v", err)
+		log.Fatal(err)
 	}
-
-	// Register callbacks before Start so no early gossip rounds are missed.
-	n.Gossip().RegisterCallback(gossip.KeyNodeDescPrefix, func(key string, val []byte) {
-		log.Printf("[gossip] node-desc  key=%s bytes=%d", key, len(val))
-	})
-	n.Gossip().RegisterCallback(gossip.KeyNodeLivenessPrefix, func(key string, val []byte) {
-		log.Printf("[gossip] liveness   key=%s bytes=%d", key, len(val))
-	})
-	n.Gossip().RegisterCallback(gossip.KeyStoreDescPrefix, func(key string, val []byte) {
-		log.Printf("[gossip] store-desc key=%s bytes=%d", key, len(val))
-	})
-
 	n.Start()
-
-	clusterID := n.ClusterID()
-	log.Printf("DucklingDB node %d started", n.NodeID())
-	log.Printf("  listen:   %s", n.RPCAddr())
-	log.Printf("  sql:      %s", n.SQLAddr())
-	log.Printf("  cluster:  %x", clusterID)
-	log.Printf("  data dir: %s", *dataDir)
-	if len(joinAddrs) == 0 {
-		log.Printf("  role:     bootstrap (first node)")
-	} else {
-		log.Printf("  joined:   %s", strings.Join(joinAddrs, ", "))
-	}
-
-	// Optional periodic status printer.
-	if *statusInterval > 0 {
-		go func() {
-			tick := time.NewTicker(*statusInterval)
-			defer tick.Stop()
-			for range tick.C {
-				peers := n.Gossip().Peers()
-				if len(peers) == 0 {
-					log.Printf("[status] node=%d  peers=(none)", n.NodeID())
-				} else {
-					log.Printf("[status] node=%d  peers=%s", n.NodeID(), strings.Join(peers, ", "))
-				}
-			}
-		}()
-	}
+	log.Printf("DucklingDB node %d of cluster %x has started", n.NodeID(), n.ClusterID())
+	log.Printf("  for other nodes: %s", n.RPCAddr())
+	log.Printf("  for SQL clients: %s", n.SQLAddr())
+	log.Printf("  data directory:  %s", *dataDir)
 
 	// Block until SIGINT / SIGTERM.
 	sig := make(chan os.Signal, 1)
@@ -161,32 +124,61 @@ func parseAddrs(list string) []string {
 
 func runStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
-	addr := fs.String("addr", ":26257", "address of the node to query")
+	addr := fs.String("addr", ":26257", "address of the node to ask")
 	fs.Parse(args)
 
-	target := *addr
-	if strings.HasPrefix(target, ":") {
-		target = "127.0.0.1" + target
-	}
-
-	rpcCtx := rpc.NewContext()
-	defer rpcCtx.Close()
-
-	conn, err := rpcCtx.GRPCDialNode(target)
+	conns := rpc.NewContext(nil)
+	defer conns.Close()
+	conn, err := conns.GRPCDialNode(parseAddrs(*addr)[0])
 	if err != nil {
-		log.Fatalf("dial %s: %v", *addr, err)
+		log.Fatal(err)
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-
-	resp, err := pb.NewInternalClient(conn).Heartbeat(ctx, &pb.PingRequest{NodeId: 0})
+	st, err := pb.NewInternalClient(conn).Status(ctx, &pb.StatusRequest{})
 	if err != nil {
-		log.Fatalf("heartbeat: %v", err)
+		log.Fatal(err)
 	}
+	printStatus(os.Stdout, st)
+}
 
-	fmt.Printf("node_id:     %d\n", resp.NodeId)
-	fmt.Printf("server_time: wall=%d logical=%d\n",
-		resp.ServerTime.WallTime, resp.ServerTime.Logical)
-	fmt.Printf("addr:        %s\n", *addr)
+func printStatus(out io.Writer, st *pb.StatusResponse) {
+	fmt.Fprintf(out, "Cluster %x as seen by node %d\n\n", st.Self.ClusterId, st.Self.NodeId)
+
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "NODE\tADDRESS\tSTATE\tREPLICAS\tLEADS")
+	for _, n := range st.Nodes {
+		load := "-\t-" // what it said last is no longer true
+		if n.State == pb.NodeStatus_LIVE {
+			load = fmt.Sprintf("%d\t%d", n.Load.GetRanges(), n.Load.GetLeads())
+		}
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\n", n.NodeId, n.Address, strings.ToLower(n.State.String()), load)
+	}
+	w.Flush()
+	fmt.Fprintln(out)
+
+	if st.RangesError != "" {
+		fmt.Fprintf(out, "The ranges cannot be read: %s\n", st.RangesError)
+		return
+	}
+	fmt.Fprintln(w, "RANGE\tREPLICAS ON NODES\tFROM\tTO")
+	for _, r := range st.Ranges {
+		var on []string
+		for _, m := range slices.SortedFunc(slices.Values(r.Replicas), func(a, b *pb.ReplicaDescriptor) int { return int(a.NodeId - b.NodeId) }) {
+			node := strconv.Itoa(int(m.NodeId))
+			if m.Learner {
+				node += " (learner)"
+			}
+			on = append(on, node)
+		}
+		from, to := "the start", "the end"
+		if len(r.StartKey) > 0 {
+			from = strconv.Quote(string(r.StartKey))
+		}
+		if len(r.EndKey) > 0 {
+			to = strconv.Quote(string(r.EndKey))
+		}
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\n", r.RangeId, strings.Join(on, ", "), from, to)
+	}
+	w.Flush()
 }

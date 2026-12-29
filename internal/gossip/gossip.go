@@ -3,6 +3,7 @@ package gossip
 import (
 	"context"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -11,7 +12,8 @@ import (
 	"github.com/duchm1606/ducklingdb/internal/util/stop"
 )
 
-const defaultInterval = 1 * time.Second
+// exchangeTimeout bounds one exchange with a peer.
+const exchangeTimeout = time.Second
 
 type Gossip struct {
 	pb.UnimplementedGossipServiceServer
@@ -30,7 +32,9 @@ type Gossip struct {
 	interval time.Duration
 }
 
-func New(nodeID int32, addr string, rpcCtx *rpc.Context, stopper *stop.Stopper) *Gossip {
+// New returns the gossip of the node that others reach at addr. After Start, it exchanges
+// news with all its peers once per interval.
+func New(nodeID int32, addr string, rpcCtx *rpc.Context, stopper *stop.Stopper, interval time.Duration) *Gossip {
 	return &Gossip{
 		nodeID:    nodeID,
 		addr:      addr,
@@ -39,7 +43,7 @@ func New(nodeID int32, addr string, rpcCtx *rpc.Context, stopper *stop.Stopper) 
 		callbacks: make(map[string][]func(string, []byte)),
 		rpcCtx:    rpcCtx,
 		stopper:   stopper,
-		interval:  defaultInterval,
+		interval:  interval,
 	}
 }
 
@@ -52,15 +56,24 @@ func (g *Gossip) RegisterCallback(keyPrefix string, fn func(key string, val []by
 	g.mu.Unlock()
 }
 
-// fireCallbacks fires all registered callbacks whose prefix matches key.
-func (g *Gossip) fireCallbacks(key string, val []byte) {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	for prefix, fns := range g.callbacks {
-		if len(key) >= len(prefix) && key[:len(prefix)] == prefix {
-			for _, fn := range fns {
-				fn(key, val)
+// receive takes over what a peer has sent, and tells those who have registered for what is
+// new to this node.
+func (g *Gossip) receive(delta map[string]*pb.Info) {
+	for _, p := range delta {
+		info := protoToInfo(p)
+		if !g.store.Combine(info) {
+			continue
+		}
+		var interested []func(key string, val []byte)
+		g.mu.RLock()
+		for prefix, fns := range g.callbacks {
+			if strings.HasPrefix(info.Key, prefix) {
+				interested = append(interested, fns...)
 			}
+		}
+		g.mu.RUnlock()
+		for _, fn := range interested {
+			fn(info.Key, info.Value) // without the lock, so that it can use g
 		}
 	}
 }
@@ -98,30 +111,25 @@ func (g *Gossip) Start() {
 		ticker := time.NewTicker(g.interval)
 		defer ticker.Stop()
 		for {
+			g.gossipRound()
 			select {
 			case <-g.stopper.ShouldStop():
 				return
 			case <-ticker.C:
-				g.gossipRound()
 			}
 		}
 	})
 }
 
+// gossipRound talks to all peers at the same time, so that those who do not answer do not
+// hold up the news for the others.
 func (g *Gossip) gossipRound() {
-	g.mu.RLock()
-	peers := make([]string, 0, len(g.peers))
-	for addr := range g.peers {
-		peers = append(peers, addr)
+	var exchanges sync.WaitGroup
+	for _, addr := range g.Peers() {
+		exchanges.Go(func() { _ = g.gossipWithPeer(addr) })
 	}
-	g.mu.RUnlock()
-
-	for _, addr := range peers {
-		_ = g.gossipWithPeer(addr)
-	}
+	exchanges.Wait()
 }
-
-// --- Part E/F: streaming RPC ---
 
 // Gossip implements GossipServiceServer. The client opens a stream,
 // sends its delta + high-water, and we respond with our own delta.
@@ -136,13 +144,7 @@ func (g *Gossip) Gossip(stream pb.GossipService_GossipServer) error {
 			return err
 		}
 
-		// Merge their delta into our store and fire callbacks for new items.
-		for _, pbInfo := range msg.Delta {
-			info := protoToInfo(pbInfo)
-			if g.store.Combine(info) {
-				g.fireCallbacks(info.Key, info.Value)
-			}
-		}
+		g.receive(msg.Delta)
 
 		// Learn about this peer for future rounds.
 		g.AddPeer(msg.Addr)
@@ -174,8 +176,9 @@ func (g *Gossip) gossipWithPeer(addr string) error {
 		return err
 	}
 
-	client := pb.NewGossipServiceClient(conn)
-	stream, err := client.Gossip(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), exchangeTimeout)
+	defer cancel()
+	stream, err := pb.NewGossipServiceClient(conn).Gossip(ctx)
 	if err != nil {
 		return err
 	}
@@ -198,12 +201,7 @@ func (g *Gossip) gossipWithPeer(addr string) error {
 		return err
 	}
 	if resp != nil {
-		for _, pbInfo := range resp.Delta {
-			info := protoToInfo(pbInfo)
-			if g.store.Combine(info) {
-				g.fireCallbacks(info.Key, info.Value)
-			}
-		}
+		g.receive(resp.Delta)
 		g.AddPeer(resp.Addr)
 	}
 	return nil
@@ -227,16 +225,12 @@ func protoToInfo(p *pb.Info) *Info {
 }
 
 func infoToProto(i *Info) *pb.Info {
-	ttlSec := int64(0)
-	if i.TTL > 0 {
-		ttlSec = int64(i.TTL / time.Second)
-	}
 	return &pb.Info{
-		Key:       i.Key,
-		Value:     i.Value,
-		OrigStamp: i.OrigStamp,
-		NodeId:    i.NodeID,
-		TtlSeconds: ttlSec,
+		Key:        i.Key,
+		Value:      i.Value,
+		OrigStamp:  i.OrigStamp,
+		NodeId:     i.NodeID,
+		TtlSeconds: int64((i.TTL + time.Second - 1) / time.Second), // 0 would mean forever
 	}
 }
 

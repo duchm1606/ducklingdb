@@ -7,7 +7,10 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net"
+	"os"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,58 +20,86 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-// freeAddr returns a concrete, currently-free loopback address. The nodes of a cluster
-// need real addresses before they start, to tell each other, and to be found again
-// after a restart.
+var portsTaken atomic.Int32
+
+// freeAddr returns a loopback address where nothing is listening, and which nobody else gets
+// in this process or, most likely, in others that run tests now. The nodes of a cluster need
+// one to be found again after a restart. The port is not one of those that the system gives
+// to connections, or one of them could take it while a node is down.
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for range 100 {
+		addr := fmt.Sprintf("127.0.0.1:%d", 10000+(os.Getpid()*100+int(portsTaken.Add(1)))%20000)
+		if l, err := net.Listen("tcp", addr); err == nil {
+			l.Close()
+			return addr
+		}
 	}
-	defer l.Close()
-	return l.Addr().String()
+	t.Fatal("no port is free")
+	return ""
 }
 
 // testCluster is a cluster of nodes as in production, down to the network and the disk.
 // They can be stopped, and restarted on the same address and data directory.
 type testCluster struct {
-	t             *testing.T
-	maxRangeBytes int64
-	addrs         []string
-	dirs          []string
-	nodes         []*Node // nil while stopped
-	clients       []pb.InternalClient
+	t     *testing.T
+	cfg   NodeConfig // what all nodes have in common
+	addrs []string
+	dirs  []string
+	nodes []*Node // nil while stopped
+
+	mu      sync.Mutex // so that nodes can be added while others use the cluster
+	clients []pb.InternalClient
 }
 
-// newTestCluster starts n nodes. Ranges larger than maxRangeBytes are split; 0 stands for
-// the default.
-func newTestCluster(t *testing.T, n int, maxRangeBytes int64) *testCluster {
+// newTestCluster starts n nodes, at least three, and waits until each range has replicas on
+// three of them.
+func newTestCluster(t *testing.T, n int, cfg NodeConfig) *testCluster {
 	t.Helper()
-	c := &testCluster{t: t, maxRangeBytes: maxRangeBytes, nodes: make([]*Node, n)}
-	for range n {
-		addr := freeAddr(t)
-		c.addrs = append(c.addrs, addr)
-		c.dirs = append(c.dirs, t.TempDir())
-		c.clients = append(c.clients, dialNode(t, addr))
-	}
+	cfg.HeartbeatInterval = 200 * time.Millisecond
+	c := &testCluster{t: t, cfg: cfg}
 	t.Cleanup(func() {
 		for i := range c.nodes {
 			c.stop(i)
 		}
 	})
-	for i := range n {
-		c.start(i)
+	for range n {
+		c.add()
 	}
+	c.waitForPlacement()
 	return c
 }
 
+// add starts a new node, and returns its index. The first one founds the cluster. The others
+// join through the first one that runs, and have to find out about the rest.
+func (c *testCluster) add() int {
+	c.t.Helper()
+	var seeds []string
+	if i := slices.IndexFunc(c.nodes, func(n *Node) bool { return n != nil }); i >= 0 {
+		seeds = []string{c.addrs[i]}
+	}
+	addr := freeAddr(c.t)
+	c.addrs = append(c.addrs, addr)
+	c.dirs = append(c.dirs, c.t.TempDir())
+	c.nodes = append(c.nodes, nil)
+	client := dialNode(c.t, addr)
+	c.mu.Lock()
+	c.clients = append(c.clients, client)
+	c.mu.Unlock()
+	c.run(len(c.nodes)-1, seeds)
+	return len(c.nodes) - 1
+}
+
+// start brings a node up again. It has to find the others by itself.
 func (c *testCluster) start(i int) {
 	c.t.Helper()
-	cfg := NodeConfig{Addr: c.addrs[i], DataDir: c.dirs[i], Peers: c.addrs, MaxRangeBytes: c.maxRangeBytes}
-	if i > 0 {
-		cfg.JoinAddrs = []string{c.addrs[0]}
-	}
+	c.run(i, nil)
+}
+
+func (c *testCluster) run(i int, seeds []string) {
+	c.t.Helper()
+	cfg := c.cfg
+	cfg.Addr, cfg.DataDir, cfg.JoinAddrs = c.addrs[i], c.dirs[i], seeds
 	node, err := NewNode(cfg)
 	if err != nil {
 		c.t.Fatalf("start node at index %d: %v", i, err)
@@ -88,6 +119,47 @@ func (c *testCluster) running() []*Node {
 	return slices.DeleteFunc(slices.Clone(c.nodes), func(n *Node) bool { return n == nil })
 }
 
+// status asks the node at index i.
+func (c *testCluster) status(i int) (*pb.StatusResponse, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return c.clients[i].Status(ctx, &pb.StatusRequest{})
+}
+
+// waitForPlacement waits until each range has voters on three of the running nodes, and no
+// other replicas.
+func (c *testCluster) waitForPlacement() {
+	c.t.Helper()
+	eventually(c.t, "enough replicas on running nodes", func() error {
+		running := make(map[int32]bool)
+		var ask int
+		for i, n := range c.nodes {
+			if n != nil {
+				running[n.Self()] = true
+				ask = i
+			}
+		}
+		st, err := c.status(ask)
+		if err != nil {
+			return err
+		}
+		if st.RangesError != "" || len(st.Ranges) == 0 {
+			return fmt.Errorf("there are %d ranges, and an error %q", len(st.Ranges), st.RangesError)
+		}
+		for _, desc := range st.Ranges {
+			for _, m := range desc.Replicas {
+				if m.Learner || !running[m.NodeId] {
+					return fmt.Errorf("range %d has the replicas %v", desc.RangeId, desc.Replicas)
+				}
+			}
+			if len(desc.Replicas) != 3 {
+				return fmt.Errorf("range %d has %d replicas", desc.RangeId, len(desc.Replicas))
+			}
+		}
+		return nil
+	})
+}
+
 // leader waits until all nodes agree on who leads the first range, and returns the index
 // of that node.
 func (c *testCluster) leader() int {
@@ -96,7 +168,7 @@ func (c *testCluster) leader() int {
 	eventually(c.t, "a leader that all nodes know", func() error {
 		var leader int32
 		for _, n := range c.running() {
-			r := n.Store().Replica(1)
+			r := n.store.Replica(1)
 			if r == nil {
 				return fmt.Errorf("node %d has no replica", n.NodeID())
 			}
@@ -150,7 +222,10 @@ func (c *testCluster) batch(reqs ...*pb.RequestUnion) (*pb.BatchResponse, error)
 	var err error
 	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		resp, rerr := c.clients[rand.IntN(len(c.clients))].Batch(ctx, &pb.BatchRequest{Requests: reqs})
+		c.mu.Lock()
+		client := c.clients[rand.IntN(len(c.clients))]
+		c.mu.Unlock()
+		resp, rerr := client.Batch(ctx, &pb.BatchRequest{Requests: reqs})
 		cancel()
 		if rerr == nil && resp.Error == nil {
 			return resp, nil
@@ -182,7 +257,7 @@ func (c *testCluster) read(key string) string {
 // keeping identical across nodes.
 func replicatedState(t *testing.T, n *Node) map[string]string {
 	t.Helper()
-	iter, err := n.Engine().NewIterator()
+	iter, err := n.engine.NewIterator()
 	if err != nil {
 		t.Fatal(err)
 	}

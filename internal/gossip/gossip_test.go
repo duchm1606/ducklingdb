@@ -1,6 +1,8 @@
 package gossip
 
 import (
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -16,16 +18,16 @@ func startGossipNode(t *testing.T, nodeID int32) (*Gossip, string) {
 	stopper := stop.NewStopper()
 	t.Cleanup(stopper.Stop)
 
-	srv, err := rpc.NewServer(":0")
+	srv, err := rpc.NewServer(":0", nil)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	rpcCtx := rpc.NewContext()
+	rpcCtx := rpc.NewContext(nil)
 	t.Cleanup(rpcCtx.Close)
 
 	addr := srv.Addr()
-	g := New(nodeID, addr, rpcCtx, stopper)
+	g := New(nodeID, addr, rpcCtx, stopper, 50*time.Millisecond)
 
 	pb.RegisterGossipServiceServer(srv.GRPCServer(), g)
 	srv.Start()
@@ -158,5 +160,65 @@ func TestGossipPeerDiscovery(t *testing.T) {
 
 	if !learned {
 		t.Fatalf("node 1 should have discovered node 2's address %s", addr2)
+	}
+}
+
+// hung is a peer that takes calls, but does not answer.
+type hung struct {
+	pb.UnimplementedGossipServiceServer
+}
+
+func (hung) Gossip(stream pb.GossipService_GossipServer) error {
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
+// Peers that hang must not keep the others from getting the news in time.
+func TestHungPeersDoNotHoldUpOthers(t *testing.T) {
+	g1, _ := startGossipNode(t, 1)
+	g2, addr2 := startGossipNode(t, 2)
+	for range 5 {
+		srv, err := rpc.NewServer("127.0.0.1:0", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pb.RegisterGossipServiceServer(srv.GRPCServer(), hung{})
+		srv.Start()
+		defer srv.GRPCServer().Stop()
+		g1.AddPeer(srv.Addr())
+	}
+	g1.AddPeer(addr2)
+	g1.Start()
+	for i := range 2 {
+		key := fmt.Sprintf("news-%d", i)
+		g1.AddInfo(key, []byte("v"), 0)
+		time.Sleep(2 * exchangeTimeout)
+		if _, ok := g2.GetInfo(key); !ok {
+			t.Errorf("%s has not arrived after %v", key, 2*exchangeTimeout)
+		}
+	}
+}
+
+// What a node does with the news can involve the gossip itself.
+func TestCallbackCanUseGossip(t *testing.T) {
+	g1, addr1 := startGossipNode(t, 1)
+	g2, _ := startGossipNode(t, 2)
+	g2.RegisterCallback("addr:", func(key string, val []byte) {
+		g2.AddPeer(string(val))
+		g2.RegisterCallback(key, func(string, []byte) {})
+	})
+	g1.AddInfo("addr:3", []byte("127.0.0.1:3"), 0)
+	done := make(chan error, 1)
+	go func() { done <- g2.gossipWithPeer(addr1) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the exchange hangs")
+	}
+	if !slices.Contains(g2.Peers(), "127.0.0.1:3") {
+		t.Errorf("the peer was not added to %v", g2.Peers())
 	}
 }

@@ -13,10 +13,8 @@ import (
 	"github.com/duchm1606/ducklingdb/internal/util/stop"
 )
 
-const (
-	defaultHeartbeatInterval  = 1 * time.Second
-	defaultLivenessThreshold  = 5 * time.Second
-)
+// missable is how many heartbeats in a row may get lost before a node counts as silent.
+const missable = 5
 
 // Liveness is the record written by each node to prove it is alive.
 // It is persisted to the engine and gossiped to all peers.
@@ -40,29 +38,35 @@ type NodeLiveness struct {
 	gossip  *gossip.Gossip
 	stopper *stop.Stopper
 
-	mu                sync.Mutex
-	self              Liveness
-	others            map[int32]Liveness
-	interval          time.Duration
-	livenessThreshold time.Duration
+	started   hlc.Timestamp
+	interval  time.Duration // from one heartbeat to the next
+	threshold time.Duration // for how long a heartbeat proves that the node is alive
+
+	mu     sync.Mutex
+	self   Liveness
+	others map[int32]Liveness
 }
 
+// New returns the liveness as seen by a node that sends a heartbeat once per interval,
+// like all others do.
 func New(
 	nodeID int32,
 	engine storage.Engine,
 	clock *hlc.Clock,
 	g *gossip.Gossip,
 	stopper *stop.Stopper,
+	interval time.Duration,
 ) *NodeLiveness {
 	nl := &NodeLiveness{
-		nodeID:            nodeID,
-		engine:            engine,
-		clock:             clock,
-		gossip:            g,
-		stopper:           stopper,
-		others:            make(map[int32]Liveness),
-		interval:          defaultHeartbeatInterval,
-		livenessThreshold: defaultLivenessThreshold,
+		nodeID:    nodeID,
+		engine:    engine,
+		clock:     clock,
+		gossip:    g,
+		stopper:   stopper,
+		started:   clock.Now(),
+		others:    make(map[int32]Liveness),
+		interval:  interval,
+		threshold: missable * interval,
 	}
 
 	// Register gossip callback so remote liveness records are cached locally.
@@ -71,17 +75,10 @@ func New(
 	return nl
 }
 
-// SetThreshold overrides the liveness expiration window. Must be called before Start.
-func (nl *NodeLiveness) SetThreshold(d time.Duration) {
-	nl.livenessThreshold = d
-}
-
-// Start begins the heartbeat loop. The first heartbeat fires immediately.
+// Start sends the first heartbeat, and goes on with that until the stopper stops.
 func (nl *NodeLiveness) Start() {
+	_ = nl.Heartbeat()
 	nl.stopper.RunWorker(func() {
-		// First heartbeat without waiting for the ticker.
-		_ = nl.Heartbeat()
-
 		ticker := time.NewTicker(nl.interval)
 		defer ticker.Stop()
 		for {
@@ -115,7 +112,7 @@ func (nl *NodeLiveness) Heartbeat() error {
 
 	now := nl.clock.Now()
 	nl.self.Expiration = hlc.Timestamp{
-		WallTime: now.WallTime + int64(nl.livenessThreshold),
+		WallTime: now.WallTime + int64(nl.threshold),
 		Logical:  now.Logical,
 	}
 
@@ -127,7 +124,7 @@ func (nl *NodeLiveness) Heartbeat() error {
 	if err != nil {
 		return err
 	}
-	nl.gossip.AddInfo(gossip.MakeNodeLivenessKey(nl.nodeID), data, nl.livenessThreshold+nl.interval)
+	nl.gossip.AddInfo(gossip.MakeNodeLivenessKey(nl.nodeID), data, nl.threshold+nl.interval)
 
 	return nil
 }
@@ -139,6 +136,17 @@ func (nl *NodeLiveness) IsLive(nodeID int32) bool {
 		return false
 	}
 	return l.IsLive(nl.clock.Now())
+}
+
+// SilentFor returns for how long a node has not been live, or 0 if it is. A node that was
+// never heard of counts as silent since this one has started, as it may have been live
+// before.
+func (nl *NodeLiveness) SilentFor(nodeID int32) time.Duration {
+	since := nl.started
+	if l, err := nl.GetLiveness(nodeID); err == nil && since.Less(l.Expiration) {
+		since = l.Expiration
+	}
+	return max(0, time.Duration(nl.clock.Now().WallTime-since.WallTime))
 }
 
 // GetLiveness returns the most recent liveness record known for nodeID.

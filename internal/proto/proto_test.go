@@ -206,9 +206,8 @@ func TestStoreDescriptorMarshalRoundTrip(t *testing.T) {
 		StoreId: 1,
 		NodeId:  1,
 		Capacity: &StoreCapacity{
-			TotalBytes: 1 << 30,
-			UsedBytes:  500 << 20,
-			RangeCount: 42,
+			Ranges: 42,
+			Leads:  7,
 		},
 	}
 
@@ -222,11 +221,8 @@ func TestStoreDescriptorMarshalRoundTrip(t *testing.T) {
 		t.Fatalf("unmarshal: %v", err)
 	}
 
-	if decoded.Capacity.RangeCount != 42 {
-		t.Fatalf("range_count: got %d, want 42", decoded.Capacity.RangeCount)
-	}
-	if decoded.Capacity.TotalBytes != 1<<30 {
-		t.Fatalf("total_bytes: got %d, want %d", decoded.Capacity.TotalBytes, 1<<30)
+	if got := decoded.Capacity; got.Ranges != 42 || got.Leads != 7 {
+		t.Fatalf("capacity: got %v, want 42 ranges, 7 leads", got)
 	}
 }
 

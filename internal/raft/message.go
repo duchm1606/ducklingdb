@@ -31,6 +31,7 @@ const (
 	// The numbers go over the wire, so new types belong at the end.
 	MsgPreVote     // PreVote RPC: probe at term+1 without adopting the term
 	MsgPreVoteResp // PreVote response
+	MsgTimeoutNow  // the leader wants the receiver to take its place
 )
 
 // SnapshotMetadata is the position in the log of a snapshot of the state machine: that of
@@ -67,6 +68,7 @@ type Message struct {
 	RejectHint uint64           // follower's last log index (fast backtrack)
 	Snapshot   SnapshotMetadata // MsgSnap
 	ReadSeq    uint64           // MsgHeartbeat: latest ReadIndex request; echoed in MsgHeartbeatResp
+	Transfer   bool             // MsgVote: the election is at the request of the leader
 }
 
 // HardState is durable Raft state that must be persisted before responding to RPCs.

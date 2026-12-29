@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/duchm1606/ducklingdb/internal/keys"
 	"github.com/duchm1606/ducklingdb/internal/kv/kvtest"
 	"github.com/duchm1606/ducklingdb/internal/kv/placement"
 	"github.com/duchm1606/ducklingdb/internal/kv/txncoord"
@@ -17,33 +16,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// readIndex returns the descriptors in the index, in the order of their keys.
-func readIndex(c *kvtest.Cluster) (index []*pb.RangeDescriptor, _ error) {
-	all := keys.RangeIndexAfter(nil)
-	err := c.Node(1).DB.Run(context.Background(), pb.Isolation_SERIALIZABLE, func(ctx context.Context, txn *txncoord.Txn) error {
-		rows, err := txn.Scan(ctx, all.Start, all.End, 0)
-		if err != nil {
-			return err
-		}
-		index = make([]*pb.RangeDescriptor, len(rows))
-		for i, row := range rows {
-			index[i] = &pb.RangeDescriptor{}
-			if err := proto.Unmarshal(row.Value.RawBytes, index[i]); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	return index, err
-}
-
 // checkIndex waits until the index has exactly the ranges that exist, and returns them.
 // They have to follow on each other without a gap.
 func checkIndex(t *testing.T, c *kvtest.Cluster) []*pb.RangeDescriptor {
 	t.Helper()
 	var index []*pb.RangeDescriptor
 	kvtest.Eventually(t, "the index of ranges", func() (err error) {
-		if index, err = readIndex(c); err != nil {
+		if index, err = placement.Ranges(context.Background(), c.Node(1).DB); err != nil {
 			return err
 		}
 		var end []byte
@@ -88,7 +67,7 @@ func TestIndexIsNeverWrong(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := readIndex(c)
+		got, err := placement.Ranges(context.Background(), c.Node(1).DB)
 		if err != nil {
 			t.Fatal(err)
 		}
