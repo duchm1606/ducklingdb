@@ -286,3 +286,78 @@ func assertEntriesEqual(t *testing.T, want, got []Entry) {
 		}
 	}
 }
+
+// Writes made after recovering from a torn record must survive the next crash.
+func TestWALAppendsAfterTornTailAreRecovered(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal")
+	reopen := func() (*WAL, []Entry) {
+		t.Helper()
+		wal, err := OpenWAL(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, err := wal.ReadAll()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wal, entries
+	}
+
+	wal, _ := reopen()
+	if err := wal.Append(&Entry{Key: []byte("before"), Op: OpPut}); err != nil {
+		t.Fatal(err)
+	}
+	torn := Entry{Key: []byte("torn"), Op: OpPut}.Encode()
+	if _, err := wal.fp.Write(torn[:len(torn)-2]); err != nil {
+		t.Fatal(err)
+	}
+	wal.Close()
+
+	wal, _ = reopen()
+	if err := wal.Append(&Entry{Key: []byte("after"), Op: OpPut}); err != nil {
+		t.Fatal(err)
+	}
+	wal.Close()
+
+	wal, entries := reopen()
+	defer wal.Close()
+	if len(entries) != 2 || string(entries[1].Key) != "after" {
+		t.Fatalf("recovered %d entries %q, want before and after", len(entries), entries)
+	}
+}
+
+// Cut a batch at every possible byte: replay must yield all of it or none.
+func TestWALBatchIsAtomic(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal")
+	wal, err := OpenWAL(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := []Entry{{Key: []byte("a"), Value: []byte("1")}, {Key: []byte("b"), Op: OpDelete}, {Key: []byte("c"), Value: []byte("3")}}
+	if err := wal.WriteAll(batch); err != nil {
+		t.Fatal(err)
+	}
+	wal.Close()
+	full, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for size := 0; size <= len(full); size++ {
+		if err := os.WriteFile(path, full[:size], 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wal, err := OpenWAL(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, err := wal.ReadAll()
+		wal.Close()
+		if err != nil {
+			t.Fatalf("%d of %d bytes: %v", size, len(full), err)
+		}
+		if want := map[bool]int{true: len(batch)}[size == len(full)]; len(entries) != want {
+			t.Fatalf("%d of %d bytes: replayed %d entries, want %d", size, len(full), len(entries), want)
+		}
+	}
+}

@@ -10,6 +10,9 @@ import (
 const (
 	OpPut uint8 = iota
 	OpDelete
+	// opBatch appears only in the WAL. Its value is a sequence of encoded entries
+	// that one checksum covers, so a batch is replayed whole or not at all.
+	opBatch
 )
 
 const entryHeaderSize = 13
@@ -35,9 +38,14 @@ type Entry struct {
 	Op    uint8
 }
 
+// encodedSize is the number of bytes Encode produces.
+func (ent Entry) encodedSize() int {
+	return entryHeaderSize + len(ent.Key) + len(ent.Value)
+}
+
 // Encode serializes the entry into the WAL binary format.
 func (ent Entry) Encode() []byte {
-	encoded := make([]byte, entryHeaderSize+len(ent.Key)+len(ent.Value))
+	encoded := make([]byte, ent.encodedSize())
 	binary.LittleEndian.PutUint32(encoded[4:8], uint32(len(ent.Key)))
 	binary.LittleEndian.PutUint32(encoded[8:12], uint32(len(ent.Value)))
 	encoded[12] = ent.Op
