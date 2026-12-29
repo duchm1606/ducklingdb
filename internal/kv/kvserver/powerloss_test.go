@@ -1,4 +1,4 @@
-package kvserver
+package kvserver_test
 
 import (
 	"context"
@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/duchm1606/ducklingdb/internal/kv/kvtest"
+	"github.com/duchm1606/ducklingdb/internal/kv/placement"
 	pb "github.com/duchm1606/ducklingdb/internal/proto"
-	"github.com/duchm1606/ducklingdb/internal/raft"
 	"github.com/duchm1606/ducklingdb/internal/storage"
-	"github.com/duchm1606/ducklingdb/internal/util/hlc"
 )
 
 var errPowerLoss = errors.New("the power is out")
@@ -28,7 +28,8 @@ type disk struct {
 }
 
 func newDisk(t *testing.T, writes []func(storage.Batch)) *disk {
-	eng := newTestEngine(t)
+	t.Helper()
+	eng := newEngine(t)
 	b := eng.NewBatch()
 	for _, write := range writes {
 		write(b)
@@ -90,38 +91,28 @@ func (b *diskBatch) commit(sync bool) error {
 }
 
 // Whatever has been acknowledged must be there after the power has failed, be it on one
-// node or on all of them at once.
+// node or on all of them at once, and no matter what ranges it has been divided into.
 func TestPowerLossLosesNothingAcknowledged(t *testing.T) {
-	tr := newGatedTransport()
-	peers := []uint64{1, 2, 3}
-	disks := make(map[uint64]*disk)
-	boot := func(id uint64, writes []func(storage.Batch)) {
-		d := newDisk(t, writes)
-		log := raft.NewLSMLogStorage(d)
-		r := NewReplica(id, raft.NewRawNode(id, peers, log), log, d, hlc.NewClock(hlc.SystemWallClock(), 500*time.Millisecond), tr.send)
-		tr.mu.Lock()
-		tr.replicas[id] = r
-		tr.mu.Unlock()
-		disks[id] = d
-		r.Start()
-		t.Cleanup(r.Stop)
-	}
-	for _, id := range peers {
-		boot(id, nil)
-	}
+	disks := make(map[int32]*disk)
+	c := kvtest.New(t, kvtest.Options{
+		Nodes:     3,
+		Placement: &placement.Config{MaxRangeBytes: 16 << 10},
+		Engine: func(node int32) storage.Engine {
+			disks[node] = newDisk(t, nil)
+			return disks[node]
+		},
+	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	// call sends a batch until it is answered.
 	call := func(req *pb.BatchRequest) *pb.BatchResponse {
 		for ctx.Err() == nil {
-			if leader := currentLeader(tr); leader != nil {
-				attempt, cancel := context.WithTimeout(ctx, time.Second)
-				resp, err := leader.Send(attempt, req)
-				cancel()
-				if err == nil {
-					return resp
-				}
+			attempt, cancel := context.WithTimeout(ctx, time.Second)
+			resp, err := c.Node(rand.Int32N(3)+1).Batch(attempt, req)
+			cancel()
+			if err == nil {
+				return resp
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
@@ -141,42 +132,52 @@ func TestPowerLossLosesNothingAcknowledged(t *testing.T) {
 				default:
 				}
 				n := acknowledged[w] + 1
-				call(&pb.BatchRequest{Requests: []*pb.RequestUnion{put(fmt.Sprintf("%d/%06d", w, n), "v")}})
+				if resp := call(&pb.BatchRequest{Requests: []*pb.RequestUnion{put(fmt.Sprintf("%d/%06d", w, n), "v")}}); resp == nil || resp.Error != nil {
+					t.Errorf("put: %v", resp)
+					return
+				}
 				acknowledged[w] = n
 			}
 		})
 	}
 	for round := range 12 {
-		waitForLeader(t, tr, 10*time.Second)
+		c.Leader(1)
 		time.Sleep(time.Duration(50+rand.IntN(200)) * time.Millisecond)
-		victims := peers
+		victims := []int32{1, 2, 3}
 		if round%3 > 0 {
-			victims = peers[round%3 : round%3+1]
+			victims = victims[round%3 : round%3+1]
 		}
-		left := make(map[uint64][]func(storage.Batch))
+		left := make(map[int32][]func(storage.Batch))
 		for _, id := range victims {
 			left[id] = disks[id].powerLoss()
 		}
 		for _, id := range victims {
-			tr.mu.RLock()
-			r := tr.replicas[id]
-			tr.mu.RUnlock()
-			r.Stop()
-			boot(id, left[id])
+			c.Stop(id)
+			disks[id] = newDisk(t, left[id])
+			c.Start(id, disks[id])
 		}
 	}
 	close(stop)
 	wg.Wait()
 
 	for w, count := range acknowledged {
-		resp := call(&pb.BatchRequest{Requests: []*pb.RequestUnion{{Value: &pb.RequestUnion_Scan{
-			Scan: &pb.ScanRequest{StartKey: fmt.Appendf(nil, "%d/", w), EndKey: fmt.Appendf(nil, "%d0", w)}}}}})
-		if resp == nil || resp.Error != nil {
-			t.Fatalf("scan: %v", resp)
+		got := 0
+		for from := fmt.Sprintf("%d/", w); from != ""; {
+			resp := call(&pb.BatchRequest{Requests: []*pb.RequestUnion{scan(from, fmt.Sprintf("%d0", w))}})
+			if resp == nil || resp.Error != nil {
+				t.Fatalf("scan: %v", resp)
+			}
+			part := resp.Responses[0].GetScan()
+			got += len(part.Rows)
+			from = string(part.ResumeKey)
 		}
-		if got := len(resp.Responses[0].GetScan().Rows); got != count || count == 0 {
+		if got != count || count == 0 {
 			t.Errorf("writer %d: %d rows, want the %d that were acknowledged", w, got, count)
 		}
 	}
-	t.Logf("%v writes acknowledged", acknowledged)
+	ranges := len(c.Node(1).Store.Replicas())
+	if ranges < 2 {
+		t.Error("the range was never split")
+	}
+	t.Logf("%v writes acknowledged, on %d ranges", acknowledged, ranges)
 }

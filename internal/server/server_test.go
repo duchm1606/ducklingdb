@@ -135,181 +135,51 @@ func TestNodeEngineReadWrite(t *testing.T) {
 	}
 }
 
-// waitForStableApplied waits until the replica's applied index has stopped
-// moving, then returns it.
-//
-// Sampling right after WaitForLeader is racy in the *passing* direction:
-// WaitForLeader returns as soon as Lead() != 0, but the no-op entry that
-// becomeLeader appends is applied later in that same Ready cycle. A sample
-// taken inside that window reads 0, and the no-op alone then advances the
-// index — so an `applied > appliedBefore` assertion would pass even if the
-// write under test never reached Raft.
-func waitForStableApplied(t *testing.T, n *Node, timeout time.Duration) uint64 {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	var last uint64
-	stable := 0
-	for time.Now().Before(deadline) {
-		r := n.getReplica()
-		if r == nil {
-			time.Sleep(10 * time.Millisecond)
-			continue
+// A batch that both reads and writes goes through the Raft log. The answers must
+// still be those of the reads in it, at their place in the batch.
+func TestMixedBatchReturnsWhatItRead(t *testing.T) {
+	n := startNode(t, NodeConfig{Addr: ":0", DataDir: t.TempDir(), NodeID: 1})
+	client := dialNode(t, n.RPCAddr())
+	for _, step := range []struct{ write, before, after string }{{"one", "", "one"}, {"two", "one", "two"}} {
+		resp, err := client.Batch(context.Background(), &pb.BatchRequest{
+			Requests: []*pb.RequestUnion{get("k"), put("k", step.write), get("k")}})
+		if err != nil || resp.Error != nil {
+			t.Fatalf("mixed batch: %v, %v", err, resp.GetError())
 		}
-		cur := r.AppliedIndex()
-		if cur != 0 && cur == last {
-			if stable++; stable >= 2 {
-				return cur
-			}
-		} else {
-			stable = 0
+		before := string(resp.Responses[0].GetGet().GetValue().GetRawBytes())
+		after := string(resp.Responses[2].GetGet().GetValue().GetRawBytes())
+		if before != step.before || after != step.after {
+			t.Errorf("read %q before and %q after writing %q, want %q and %q", before, after, step.write, step.before, step.after)
 		}
-		last = cur
-		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("applied index did not stabilise within %s (last=%d)", timeout, last)
-	return 0
 }
 
-func TestBatchRPCPutAndGet(t *testing.T) {
-	n, err := NewNode(NodeConfig{
-		Addr:    ":0",
-		DataDir: t.TempDir(),
-		NodeID:  1,
-	})
+// What is wrong with a request is said in the response. Errors of the RPC are about not
+// getting one.
+func TestRequestErrorIsPartOfTheResponse(t *testing.T) {
+	n := startNode(t, NodeConfig{Addr: ":0", DataDir: t.TempDir(), NodeID: 1})
+	resp, err := dialNode(t, n.RPCAddr()).Batch(context.Background(), &pb.BatchRequest{Requests: []*pb.RequestUnion{put("", "v")}})
+	if err != nil || resp.Error == nil {
+		t.Fatalf("a write to the empty key returned %v, %v; want an error in the response", resp, err)
+	}
+}
+
+// The engine is closed when the node has stopped, so nothing must use it any more.
+func TestStoppedNodeRefusesWork(t *testing.T) {
+	n, err := NewNode(NodeConfig{Addr: ":0", DataDir: t.TempDir(), NodeID: 1})
 	if err != nil {
-		t.Fatalf("NewNode: %v", err)
+		t.Fatal(err)
 	}
 	n.Start()
-	defer n.Stop()
-
-	// Writes now require a committed Raft entry, so the group must have a
-	// leader before the client writes.
 	if !n.WaitForLeader(5 * time.Second) {
-		t.Fatal("raft group has no leader; writes cannot be committed")
+		n.Stop()
+		t.Fatal("no leader")
 	}
-
-	conn, err := n.RPCContext().GRPCDialNode(n.RPCAddr())
-	if err != nil {
-		t.Fatalf("GRPCDialNode: %v", err)
-	}
-	client := pb.NewInternalClient(conn)
-
-	appliedBefore := waitForStableApplied(t, n, 5*time.Second)
-
-	putResp, err := client.Batch(context.Background(), &pb.BatchRequest{
-		Requests: []*pb.RequestUnion{
-			{Value: &pb.RequestUnion_Put{Put: &pb.PutRequest{
-				Key:   []byte("rpc-key"),
-				Value: &pb.Value{RawBytes: []byte("rpc-val")},
-			}}},
-		},
-	})
-	if err != nil {
-		t.Fatalf("Put via RPC: %v", err)
-	}
-	if putResp.Error != nil {
-		t.Fatalf("Put error: %s", putResp.Error.Message)
-	}
-
-	// The write must have been committed through Raft, not applied directly to
-	// local MVCC. Before the write path was collapsed, this test passed with
-	// nodeServer.Batch never touching Raft at all.
-	// Exactly one entry: the write under test. `>` would also be satisfied by
-	// the leader's bootstrap no-op landing late.
-	if applied := n.getReplica().AppliedIndex(); applied != appliedBefore+1 {
-		t.Fatalf("write did not go through the Raft log as exactly one entry: applied %d, want %d",
-			applied, appliedBefore+1)
-	}
-
-	getResp, err := client.Batch(context.Background(), &pb.BatchRequest{
-		Requests: []*pb.RequestUnion{
-			{Value: &pb.RequestUnion_Get{Get: &pb.GetRequest{
-				Key: []byte("rpc-key"),
-			}}},
-		},
-	})
-	if err != nil {
-		t.Fatalf("Get via RPC: %v", err)
-	}
-	if getResp.Error != nil {
-		t.Fatalf("Get error: %s", getResp.Error.Message)
-	}
-
-	val := getResp.Responses[0].GetGet().GetValue()
-	if val == nil || string(val.RawBytes) != "rpc-val" {
-		t.Fatalf("got %q, want %q", val.GetRawBytes(), "rpc-val")
-	}
-}
-
-func TestCrossNodeBatchRPC(t *testing.T) {
-	nodeA, err := NewNode(NodeConfig{
-		Addr:    ":0",
-		DataDir: t.TempDir(),
-		NodeID:  1,
-	})
-	if err != nil {
-		t.Fatalf("NewNode A: %v", err)
-	}
-	nodeA.Start()
-	defer nodeA.Stop()
-
-	nodeB, err := NewNode(NodeConfig{
-		Addr:    ":0",
-		DataDir: t.TempDir(),
-		NodeID:  2,
-	})
-	if err != nil {
-		t.Fatalf("NewNode B: %v", err)
-	}
-	nodeB.Start()
-	defer nodeB.Stop()
-
-	if !nodeA.WaitForLeader(5 * time.Second) {
-		t.Fatal("nodeA raft group has no leader; writes cannot be committed")
-	}
-
-	conn, err := nodeB.RPCContext().GRPCDialNode(nodeA.RPCAddr())
-	if err != nil {
-		t.Fatalf("B dial A: %v", err)
-	}
-	client := pb.NewInternalClient(conn)
-
-	appliedBefore := waitForStableApplied(t, nodeA, 5*time.Second)
-
-	_, err = client.Batch(context.Background(), &pb.BatchRequest{
-		Requests: []*pb.RequestUnion{
-			{Value: &pb.RequestUnion_Put{Put: &pb.PutRequest{
-				Key:   []byte("cross-key"),
-				Value: &pb.Value{RawBytes: []byte("cross-val")},
-			}}},
-		},
-	})
-	if err != nil {
-		t.Fatalf("Put A from B: %v", err)
-	}
-
-	// The write was committed through nodeA's Raft log, not written directly to
-	// its engine by the RPC handler.
-	// Exactly one entry: the write under test. `>` would also be satisfied by
-	// the leader's bootstrap no-op landing late.
-	if applied := nodeA.getReplica().AppliedIndex(); applied != appliedBefore+1 {
-		t.Fatalf("write did not go through the Raft log as exactly one entry: applied %d, want %d",
-			applied, appliedBefore+1)
-	}
-
-	getResp, err := client.Batch(context.Background(), &pb.BatchRequest{
-		Requests: []*pb.RequestUnion{
-			{Value: &pb.RequestUnion_Get{Get: &pb.GetRequest{
-				Key: []byte("cross-key"),
-			}}},
-		},
-	})
-	if err != nil {
-		t.Fatalf("Get A from B: %v", err)
-	}
-
-	val := getResp.Responses[0].GetGet().GetValue()
-	if val == nil || string(val.RawBytes) != "cross-val" {
-		t.Fatalf("got %q, want %q", val.GetRawBytes(), "cross-val")
+	r := n.Store().Replica(1)
+	n.Stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if resp, err := r.Send(ctx, &pb.BatchRequest{Requests: []*pb.RequestUnion{put("k", "v")}}); err == nil || ctx.Err() != nil {
+		t.Errorf("a write on a stopped node returned %v, %v; want to be refused at once", resp, err)
 	}
 }

@@ -12,7 +12,7 @@ import (
 type batchRunner struct{ eng *lsm.LSMEngine }
 
 func (b batchRunner) Batch(_ context.Context, req *pb.BatchRequest) (*pb.BatchResponse, error) {
-	return evaluate(b.eng, &pb.Command{Batch: req})
+	return evaluate(b.eng, &pb.RangeDescriptor{}, &pb.Command{Batch: req})
 }
 
 func setup(t *testing.T) batchRunner {

@@ -6,21 +6,22 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/duchm1606/ducklingdb/internal/client"
 	"github.com/duchm1606/ducklingdb/internal/gossip"
 	"github.com/duchm1606/ducklingdb/internal/kv/kvserver"
 	"github.com/duchm1606/ducklingdb/internal/kv/kvserver/liveness"
+	"github.com/duchm1606/ducklingdb/internal/kv/placement"
+	"github.com/duchm1606/ducklingdb/internal/kv/router"
 	"github.com/duchm1606/ducklingdb/internal/kv/txncoord"
 	pb "github.com/duchm1606/ducklingdb/internal/proto"
-	"github.com/duchm1606/ducklingdb/internal/raft"
 	"github.com/duchm1606/ducklingdb/internal/rpc"
 	"github.com/duchm1606/ducklingdb/internal/sql/pgwire"
 	"github.com/duchm1606/ducklingdb/internal/storage"
@@ -45,6 +46,7 @@ type NodeConfig struct {
 	NodeID            NodeID
 	LivenessThreshold time.Duration // 0 → default (5s)
 	HeartbeatInterval time.Duration // 0 → default (1s)
+	MaxRangeBytes     int64         // a larger range is split; 0 → default (64 MiB)
 }
 
 type Node struct {
@@ -59,18 +61,18 @@ type Node struct {
 	liveness     *liveness.NodeLiveness
 	clockMonitor *rpc.RemoteClockMonitor
 	stopper      *Stopper
-	kvClient     *client.Client // reaches the leader, which may be this node
+	conns        *nodeConns
+	store        *kvserver.Store
+	router       *router.Router
 	db           *txncoord.DB
-	sqlListener  net.Listener // nil if there is no SQLAddr
+	placement    *placement.Manager
+	firstRange   atomic.Pointer[pb.RangeDescriptor] // the newest one heard of
+	sqlListener  net.Listener                       // nil if there is no SQLAddr
 	sqlServer    *pgwire.Server
 
 	heartbeatInterval time.Duration
 
-	replica      *kvserver.Replica
-	replicaMu    sync.RWMutex
-	addrToNodeID map[string]uint64
-	addrMu       sync.RWMutex
-	peerAddrs    []string
+	peerAddrs []string
 
 	// peerResolveTimeout bounds one attempt at resolving peer NodeIDs from
 	// gossip. Overridable in tests so the retry loop can be exercised quickly.
@@ -164,30 +166,39 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		liveness:           nl,
 		clockMonitor:       clockMonitor,
 		stopper:            stopper,
+		conns:              &nodeConns{rpcCtx: rpcCtx, addrs: map[int32]string{int32(nodeID): nodeAddr}},
 		heartbeatInterval:  cfg.HeartbeatInterval,
-		addrToNodeID:       make(map[string]uint64),
 		peerAddrs:          cfg.Peers,
 		peerResolveTimeout: defaultPeerResolveTimeout,
 		sqlListener:        sqlListener,
 	}
+	n.router = router.New(n)
+	n.store = kvserver.NewStore(kvserver.StoreConfig{
+		NodeID:    int32(nodeID),
+		Engine:    engine,
+		Clock:     clock,
+		Transport: newRaftTransport(n.conns, stopper),
+		Sender:    n.router,
+	})
+	n.db = txncoord.NewDB(n.router, clock)
+	n.placement = placement.New(placement.Config{
+		Store:         n.store,
+		DB:            n.db,
+		AnnounceFirst: n.announceFirstRange,
+		MaxRangeBytes: cfg.MaxRangeBytes,
+	})
 
-	n.kvClient = client.New(append([]string{srv.Addr()}, cfg.Peers...)...)
-	n.db = txncoord.NewDB(n.kvClient, clock)
-
-	// Seed own address into the map.
-	n.addrMu.Lock()
-	n.addrToNodeID[nodeAddr] = uint64(nodeID)
-	n.addrMu.Unlock()
-
-	// Register gossip callback to populate addrToNodeID when node descriptors arrive.
 	g.RegisterCallback(gossip.KeyNodeDescPrefix, func(key string, val []byte) {
 		var nd pb.NodeDescriptor
-		if err := proto.Unmarshal(val, &nd); err != nil {
-			return
+		if err := proto.Unmarshal(val, &nd); err == nil {
+			n.conns.learn(&nd)
 		}
-		n.addrMu.Lock()
-		n.addrToNodeID[nd.Address] = uint64(nd.NodeId)
-		n.addrMu.Unlock()
+	})
+	g.RegisterCallback(gossip.KeyFirstRange, func(key string, val []byte) {
+		desc := &pb.RangeDescriptor{}
+		if err := proto.Unmarshal(val, desc); err == nil {
+			n.learnFirstRange(desc)
+		}
 	})
 
 	allocator := newNodeIDAllocator(engine, clusterID)
@@ -200,8 +211,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	pb.RegisterInternalServer(srv.GRPCServer(), svc)
 	pb.RegisterGossipServiceServer(srv.GRPCServer(), g)
 
-	raftSvc := &raftServiceServer{node: n}
-	pb.RegisterRaftServiceServer(srv.GRPCServer(), raftSvc)
+	pb.RegisterRaftServiceServer(srv.GRPCServer(), &raftService{store: n.store})
 
 	return n, nil
 }
@@ -216,87 +226,56 @@ func (n *Node) Start() {
 	descBytes, _ := proto.Marshal(n.desc)
 	n.gossip.AddInfo(gossip.MakeNodeDescKey(int32(n.id)), descBytes, 0)
 
-	n.startRaftReplica()
+	n.stopper.RunWorker(func() {
+		if err := n.startStore(); err != nil {
+			log.Printf("node %d: no data is served: %v", n.id, err)
+			return
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			select {
+			case <-n.stopper.ShouldStop():
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		n.placement.Run(ctx)
+	})
 	if n.sqlListener != nil {
 		n.sqlServer = pgwire.Serve(n.sqlListener, n.db)
 	}
 }
 
-// startRaftReplica brings up this node's Replica.
-//
-// A node always gets a Replica now, including a single-node cluster, which
-// becomes a one-peer Raft group. There is no "no peers means no consensus"
-// mode: previously a node started with no peers wrote straight to local MVCC,
-// so whether a write was replicated depended on how the process was launched.
-func (n *Node) startRaftReplica() {
-	// No peers to discover — build the group synchronously so the node is
-	// never briefly writable without Raft.
-	if len(n.peerAddrs) == 0 {
-		n.initReplica([]uint64{uint64(n.id)})
-		return
+// startStore brings up this node's replicas. If it has none, it founds the cluster
+// together with its peers first. A node without peers is a cluster of one.
+func (n *Node) startStore() error {
+	ranges, err := kvserver.StoredRanges(n.engine)
+	if err != nil {
+		return err
 	}
-	// A group that has formed before does not need all its members back to find
-	// out who they are, only a quorum to make progress.
-	if ids, err := loadRaftGroup(n.engine, n.peerAddrs); err != nil {
-		log.Printf("[raft] ignoring stored group membership: %v", err)
-	} else if ids != nil {
-		n.addrMu.Lock()
-		for i, addr := range n.peerAddrs {
-			n.addrToNodeID[addr] = ids[i]
+	if len(ranges) > 0 && len(n.peerAddrs) > 0 {
+		// Before we went down we may have helped a leader serve a read at a timestamp our
+		// clock has not reached yet. Taking part in elections before then could give a range
+		// a leader that writes below that read.
+		select {
+		case <-time.After(n.clock.MaxOffset()):
+		case <-n.stopper.ShouldStop():
+			return nil
 		}
-		n.addrMu.Unlock()
-		n.stopper.RunWorker(func() {
-			// Before we went down we may have helped a leader serve a read at a
-			// timestamp our clock has not reached yet. Taking part in elections before
-			// then could give the group a leader that writes below that read.
-			select {
-			case <-time.After(n.clock.MaxOffset()):
-				n.initReplica(ids)
-			case <-n.stopper.ShouldStop():
-			}
-		})
-		return
 	}
-	n.stopper.RunWorker(func() {
-		// Retry with backoff rather than giving up. Returning after one failed
-		// attempt left getReplica() nil forever, so a node that merely started
-		// before its peers became permanently unable to accept writes —
-		// "never ready" instead of "not ready yet".
-		backoff := 500 * time.Millisecond
-		const maxBackoff = 10 * time.Second
-		for {
-			peerIDs, err := n.waitForPeerIDs(n.peerResolveTimeout)
-			if err == nil {
-				err = saveRaftGroup(n.engine, n.peerAddrs, peerIDs)
-			}
-			if err == nil {
-				n.initReplica(peerIDs)
-				return
-			}
-			log.Printf("[raft] could not form the group (retrying in %s): %v", backoff, err)
-			select {
-			case <-time.After(backoff):
-			case <-n.stopper.ShouldStop():
-				return
-			}
-			if backoff < maxBackoff {
-				backoff *= 2
+	if len(ranges) == 0 {
+		nodes := []int32{int32(n.id)}
+		if len(n.peerAddrs) > 0 {
+			if nodes = n.waitForPeers(); nodes == nil {
+				return nil
 			}
 		}
-	})
-}
-
-func (n *Node) initReplica(peerIDs []uint64) {
-	log.Printf("[raft] starting replica id=%d peers=%v", n.id, peerIDs)
-	storage := raft.NewLSMLogStorage(n.engine)
-	rn := raft.NewRawNode(uint64(n.id), peerIDs, storage)
-	transport := newRaftTransport(uint64(n.id), n.nodeAddress, n.rpcContext, n.stopper)
-	r := kvserver.NewReplica(uint64(n.id), rn, storage, n.engine, n.clock, transport.send)
-	n.replicaMu.Lock()
-	n.replica = r
-	n.replicaMu.Unlock()
-	r.Start()
-	log.Printf("[raft] replica started")
+		if err := kvserver.Bootstrap(n.engine, nodes); err != nil {
+			return err
+		}
+	}
+	return n.store.Start()
 }
 
 // WaitForLeader blocks until this node's Raft group has a leader, or the
@@ -305,7 +284,7 @@ func (n *Node) initReplica(peerIDs []uint64) {
 func (n *Node) WaitForLeader(timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if r := n.getReplica(); r != nil && r.Lead() != 0 {
+		if r := n.store.Replica(1); r != nil && r.LeaderNode() != 0 {
 			return true
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -313,31 +292,71 @@ func (n *Node) WaitForLeader(timeout time.Duration) bool {
 	return false
 }
 
-func (n *Node) waitForPeerIDs(timeout time.Duration) ([]uint64, error) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		n.addrMu.RLock()
-		found := make([]uint64, 0, len(n.peerAddrs))
-		allFound := true
+// waitForPeers returns the IDs of all founding members, in order, once each has made
+// itself known, or nil if the node is stopped before.
+func (n *Node) waitForPeers() []int32 {
+	for {
+		var ids []int32
 		for _, addr := range n.peerAddrs {
-			id, ok := n.addrToNodeID[addr]
-			if !ok {
-				allFound = false
-				break
+			if id := n.conns.nodeAt(addr); id != 0 {
+				ids = append(ids, id)
 			}
-			found = append(found, id)
 		}
-		n.addrMu.RUnlock()
-		if allFound {
-			return found, nil
+		if len(ids) == len(n.peerAddrs) {
+			slices.Sort(ids)
+			return ids
 		}
 		select {
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(100 * time.Millisecond):
 		case <-n.stopper.ShouldStop():
-			return nil, errors.New("node is stopping")
+			return nil
 		}
 	}
-	return nil, fmt.Errorf("timeout waiting for peer NodeIDs")
+}
+
+// Self implements router.Nodes.
+func (n *Node) Self() int32 { return int32(n.id) }
+
+// Send implements router.Nodes.
+func (n *Node) Send(ctx context.Context, node int32, req *pb.BatchRequest) (*pb.BatchResponse, error) {
+	if node == int32(n.id) {
+		return n.store.Send(ctx, req)
+	}
+	conn, err := n.conns.dial(node)
+	if err != nil {
+		return nil, err
+	}
+	return pb.NewInternalClient(conn).Batch(ctx, req)
+}
+
+// FirstRange implements router.Nodes.
+func (n *Node) FirstRange() *pb.RangeDescriptor {
+	if r := n.store.Replica(1); r != nil {
+		n.learnFirstRange(r.Descriptor())
+	}
+	return n.firstRange.Load()
+}
+
+func (n *Node) learnFirstRange(desc *pb.RangeDescriptor) {
+	for {
+		old := n.firstRange.Load()
+		if old != nil && old.Generation >= desc.Generation || n.firstRange.CompareAndSwap(old, desc) {
+			return
+		}
+	}
+}
+
+// announceFirstRange gossips desc unless others already know.
+func (n *Node) announceFirstRange(desc *pb.RangeDescriptor) {
+	if info, ok := n.gossip.GetInfo(gossip.KeyFirstRange); ok {
+		var known pb.RangeDescriptor
+		if err := proto.Unmarshal(info.Value, &known); err == nil && known.Generation >= desc.Generation {
+			return
+		}
+	}
+	if data, err := proto.Marshal(desc); err == nil {
+		n.gossip.AddInfo(gossip.KeyFirstRange, data, 0)
+	}
 }
 
 // startHeartbeatWorker periodically pings all gossip peers, measures clock
@@ -382,23 +401,13 @@ func (n *Node) Stop() {
 		n.sqlListener.Close()
 	}
 	n.db.Close()
-	n.kvClient.Close()
-	// Order matters. Background workers go first, because one of them creates
-	// the replica: afterwards there either is one or never will be. Then the
-	// replica, whose loop writes to the engine, and the engine last.
+	// Order matters. Background workers go first, because one of them starts the store.
+	// Then the store, which writes to the engine, and the engine last.
 	n.stopper.Stop()
-	if r := n.getReplica(); r != nil {
-		r.Stop()
-	}
+	n.store.Stop()
 	n.rpcServer.Stop()
 	n.rpcContext.Close()
 	n.engine.Close()
-}
-
-func (n *Node) getReplica() *kvserver.Replica {
-	n.replicaMu.RLock()
-	defer n.replicaMu.RUnlock()
-	return n.replica
 }
 
 // normalizeAddr converts ":port" to "127.0.0.1:port" to match the peer
@@ -413,22 +422,6 @@ func normalizeAddr(addr string) string {
 func (n *Node) NodeID() NodeID       { return n.id }
 func (n *Node) ClusterID() ClusterID { return n.clusterID }
 
-// nodeAddress resolves a NodeID to a dialable address via the gossiped node
-// descriptors. Returns "" when the node is unknown (id 0, or not yet observed in
-// gossip) — a client looking for the leader should then retry, not redirect.
-func (n *Node) nodeAddress(id uint64) string {
-	if id == 0 {
-		return ""
-	}
-	n.addrMu.RLock()
-	defer n.addrMu.RUnlock()
-	for addr, nid := range n.addrToNodeID {
-		if nid == id {
-			return addr
-		}
-	}
-	return ""
-}
 func (n *Node) Descriptor() *pb.NodeDescriptor { return n.desc }
 func (n *Node) Engine() storage.Engine         { return n.engine }
 func (n *Node) Clock() *hlc.Clock              { return n.clock }
@@ -445,6 +438,9 @@ func (n *Node) Stopper() *Stopper                     { return n.stopper }
 // DB runs transactions with this node as their coordinator.
 func (n *Node) DB() *txncoord.DB { return n.db }
 
+// Store holds the node's replicas.
+func (n *Node) Store() *kvserver.Store { return n.store }
+
 type nodeServer struct {
 	pb.UnimplementedInternalServer
 	heartbeat *rpc.HeartbeatService
@@ -457,29 +453,6 @@ func (s *nodeServer) Heartbeat(ctx context.Context, req *pb.PingRequest) (*pb.Pi
 	return s.heartbeat.Heartbeat(ctx, req)
 }
 
-// errReplicaNotReady is returned while the Raft group is still forming. It is
-// deliberately an error rather than a fall-back to a local write: a silent
-// fall-back is how unreplicated data used to get accepted during the first
-// seconds of a cluster's life, only to be overwritten by the Raft log later.
-//
-// It is a gRPC codes.Unavailable status — the standard "transient, retry later"
-// signal.
-var errReplicaNotReady = status.Error(codes.Unavailable, "raft replica not ready on this node")
-
-// redirect points the client to the leader. It leaves the address empty if this
-// node does not know the leader, as during an election; the client then waits and
-// tries again.
-func (s *nodeServer) redirect(r *kvserver.Replica) *pb.NotLeaderError {
-	leader := r.Lead()
-	if leader == uint64(s.node.NodeID()) {
-		return &pb.NotLeaderError{} // we were asked before our term began, or after it ended
-	}
-	return &pb.NotLeaderError{
-		LeaderNodeId:  leader,
-		LeaderAddress: s.node.nodeAddress(leader),
-	}
-}
-
 // unavailable reports that a request got no answer although nothing was wrong with
 // it, using the code that tells clients so.
 func unavailable(err error) error {
@@ -489,21 +462,18 @@ func unavailable(err error) error {
 	return status.Error(codes.Unavailable, err.Error())
 }
 
-// Batch serves the KV API. Only the leader does; see kvserver.Replica.Send.
+// Batch serves the KV API. A batch that does not say for which range it is comes from a
+// client that wants this node to take care of it.
 func (s *nodeServer) Batch(ctx context.Context, req *pb.BatchRequest) (*pb.BatchResponse, error) {
-	r := s.node.getReplica()
-	if r == nil {
-		return nil, errReplicaNotReady
+	send := s.node.store.Send
+	if req.Header.GetRangeId() == 0 {
+		send = s.node.router.Batch
 	}
-	resp, err := r.Send(ctx, req)
-	switch {
-	case errors.Is(err, kvserver.ErrNotLeader):
-		return &pb.BatchResponse{NotLeader: s.redirect(r)}, nil
-	case err != nil:
+	resp, err := send(ctx, req)
+	if err != nil {
 		return nil, unavailable(err)
-	default:
-		return resp, nil
 	}
+	return resp, nil
 }
 
 func (s *nodeServer) AllocateNodeID(_ context.Context, _ *pb.AllocateNodeIDRequest) (*pb.AllocateNodeIDResponse, error) {

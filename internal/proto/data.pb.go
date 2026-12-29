@@ -188,7 +188,9 @@ type TxnMeta struct {
 	// Clock readings of the nodes it has read from, taken at first contact. Any
 	// value above such a reading was written on that node after the transaction
 	// began, so there is nothing uncertain about it.
-	Observed      map[int32]*Timestamp `protobuf:"bytes,9,rep,name=observed,proto3" json:"observed,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Observed map[int32]*Timestamp `protobuf:"bytes,9,rep,name=observed,proto3" json:"observed,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// The first key it wrote. Its record is kept on the range that holds this key.
+	Anchor        []byte `protobuf:"bytes,10,opt,name=anchor,proto3" json:"anchor,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -286,11 +288,22 @@ func (x *TxnMeta) GetObserved() map[int32]*Timestamp {
 	return nil
 }
 
+func (x *TxnMeta) GetAnchor() []byte {
+	if x != nil {
+		return x.Anchor
+	}
+	return nil
+}
+
 // TxnRecord decides the fate of a transaction: all its intents take effect at the
 // moment the status here becomes COMMITTED.
 //
 // A record exists only once there is something to say that an intent does not:
 // that the transaction finished, was pushed, or has been running for a while.
+//
+// The one that counts belongs to the transaction's anchor. If somebody else has
+// removed the intent of an aborted transaction from some other key, there is a record
+// for that key, too, in case the transaction does not know yet and comes back to it.
 type TxnRecord struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	Status         TxnStatus              `protobuf:"varint,1,opt,name=status,proto3,enum=ducklingdb.proto.TxnStatus" json:"status,omitempty"`
@@ -469,6 +482,7 @@ type Error struct {
 	//	*Error_SnapshotTooOld
 	//	*Error_TxnRetry
 	//	*Error_PushFailed
+	//	*Error_KeyNotInRange
 	Detail        isError_Detail `protobuf_oneof:"detail"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -563,6 +577,15 @@ func (x *Error) GetPushFailed() *PushFailedError {
 	return nil
 }
 
+func (x *Error) GetKeyNotInRange() *KeyNotInRangeError {
+	if x != nil {
+		if x, ok := x.Detail.(*Error_KeyNotInRange); ok {
+			return x.KeyNotInRange
+		}
+	}
+	return nil
+}
+
 type isError_Detail interface {
 	isError_Detail()
 }
@@ -590,6 +613,11 @@ type Error_PushFailed struct {
 	PushFailed *PushFailedError `protobuf:"bytes,6,opt,name=push_failed,json=pushFailed,proto3,oneof"`
 }
 
+type Error_KeyNotInRange struct {
+	// Handled by the store, which tells the sender where to go instead.
+	KeyNotInRange *KeyNotInRangeError `protobuf:"bytes,7,opt,name=key_not_in_range,json=keyNotInRange,proto3,oneof"`
+}
+
 func (*Error_WriteIntent) isError_Detail() {}
 
 func (*Error_WriteTooOld) isError_Detail() {}
@@ -600,6 +628,8 @@ func (*Error_TxnRetry) isError_Detail() {}
 
 func (*Error_PushFailed) isError_Detail() {}
 
+func (*Error_KeyNotInRange) isError_Detail() {}
+
 // Intent is an uncommitted write of some other transaction.
 type Intent struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
@@ -608,6 +638,7 @@ type Intent struct {
 	TxnPriority    int32                  `protobuf:"varint,3,opt,name=txn_priority,json=txnPriority,proto3" json:"txn_priority,omitempty"`
 	TxnActiveSince *Timestamp             `protobuf:"bytes,4,opt,name=txn_active_since,json=txnActiveSince,proto3" json:"txn_active_since,omitempty"`
 	Timestamp      *Timestamp             `protobuf:"bytes,5,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	TxnAnchor      []byte                 `protobuf:"bytes,6,opt,name=txn_anchor,json=txnAnchor,proto3" json:"txn_anchor,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -673,6 +704,13 @@ func (x *Intent) GetTxnActiveSince() *Timestamp {
 func (x *Intent) GetTimestamp() *Timestamp {
 	if x != nil {
 		return x.Timestamp
+	}
+	return nil
+}
+
+func (x *Intent) GetTxnAnchor() []byte {
+	if x != nil {
+		return x.TxnAnchor
 	}
 	return nil
 }
@@ -898,6 +936,42 @@ func (*PushFailedError) Descriptor() ([]byte, []int) {
 	return file_internal_proto_data_proto_rawDescGZIP(), []int{11}
 }
 
+type KeyNotInRangeError struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *KeyNotInRangeError) Reset() {
+	*x = KeyNotInRangeError{}
+	mi := &file_internal_proto_data_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *KeyNotInRangeError) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*KeyNotInRangeError) ProtoMessage() {}
+
+func (x *KeyNotInRangeError) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_data_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use KeyNotInRangeError.ProtoReflect.Descriptor instead.
+func (*KeyNotInRangeError) Descriptor() ([]byte, []int) {
+	return file_internal_proto_data_proto_rawDescGZIP(), []int{12}
+}
+
 var File_internal_proto_data_proto protoreflect.FileDescriptor
 
 const file_internal_proto_data_proto_rawDesc = "" +
@@ -905,7 +979,7 @@ const file_internal_proto_data_proto_rawDesc = "" +
 	"\x19internal/proto/data.proto\x12\x10ducklingdb.proto\"B\n" +
 	"\tTimestamp\x12\x1b\n" +
 	"\twall_time\x18\x01 \x01(\x03R\bwallTime\x12\x18\n" +
-	"\alogical\x18\x02 \x01(\x05R\alogical\"\xb7\x04\n" +
+	"\alogical\x18\x02 \x01(\x05R\alogical\"\xcf\x04\n" +
 	"\aTxnMeta\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\fR\x02id\x129\n" +
 	"\tisolation\x18\x02 \x01(\x0e2\x1b.ducklingdb.proto.IsolationR\tisolation\x12\x1a\n" +
@@ -915,7 +989,9 @@ const file_internal_proto_data_proto_rawDesc = "" +
 	"\x0eread_timestamp\x18\x06 \x01(\v2\x1b.ducklingdb.proto.TimestampR\rreadTimestamp\x12D\n" +
 	"\x0fwrite_timestamp\x18\a \x01(\v2\x1b.ducklingdb.proto.TimestampR\x0ewriteTimestamp\x12@\n" +
 	"\rmax_timestamp\x18\b \x01(\v2\x1b.ducklingdb.proto.TimestampR\fmaxTimestamp\x12C\n" +
-	"\bobserved\x18\t \x03(\v2'.ducklingdb.proto.TxnMeta.ObservedEntryR\bobserved\x1aX\n" +
+	"\bobserved\x18\t \x03(\v2'.ducklingdb.proto.TxnMeta.ObservedEntryR\bobserved\x12\x16\n" +
+	"\x06anchor\x18\n" +
+	" \x01(\fR\x06anchor\x1aX\n" +
 	"\rObservedEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x05R\x03key\x121\n" +
 	"\x05value\x18\x02 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x05value:\x028\x01\"\xc1\x01\n" +
@@ -928,7 +1004,7 @@ const file_internal_proto_data_proto_rawDesc = "" +
 	"\ttimestamp\x18\x02 \x01(\v2\x1b.ducklingdb.proto.TimestampR\ttimestamp\"K\n" +
 	"\bKeyValue\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12-\n" +
-	"\x05value\x18\x02 \x01(\v2\x17.ducklingdb.proto.ValueR\x05value\"\x97\x03\n" +
+	"\x05value\x18\x02 \x01(\v2\x17.ducklingdb.proto.ValueR\x05value\"\xe8\x03\n" +
 	"\x05Error\x12\x18\n" +
 	"\amessage\x18\x01 \x01(\tR\amessage\x12G\n" +
 	"\fwrite_intent\x18\x02 \x01(\v2\".ducklingdb.proto.WriteIntentErrorH\x00R\vwriteIntent\x12H\n" +
@@ -936,14 +1012,17 @@ const file_internal_proto_data_proto_rawDesc = "" +
 	"\x10snapshot_too_old\x18\x04 \x01(\v2%.ducklingdb.proto.SnapshotTooOldErrorH\x00R\x0esnapshotTooOld\x12>\n" +
 	"\ttxn_retry\x18\x05 \x01(\v2\x1f.ducklingdb.proto.TxnRetryErrorH\x00R\btxnRetry\x12D\n" +
 	"\vpush_failed\x18\x06 \x01(\v2!.ducklingdb.proto.PushFailedErrorH\x00R\n" +
-	"pushFailedB\b\n" +
-	"\x06detail\"\xd6\x01\n" +
+	"pushFailed\x12O\n" +
+	"\x10key_not_in_range\x18\a \x01(\v2$.ducklingdb.proto.KeyNotInRangeErrorH\x00R\rkeyNotInRangeB\b\n" +
+	"\x06detail\"\xf5\x01\n" +
 	"\x06Intent\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x15\n" +
 	"\x06txn_id\x18\x02 \x01(\fR\x05txnId\x12!\n" +
 	"\ftxn_priority\x18\x03 \x01(\x05R\vtxnPriority\x12E\n" +
 	"\x10txn_active_since\x18\x04 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x0etxnActiveSince\x129\n" +
-	"\ttimestamp\x18\x05 \x01(\v2\x1b.ducklingdb.proto.TimestampR\ttimestamp\"y\n" +
+	"\ttimestamp\x18\x05 \x01(\v2\x1b.ducklingdb.proto.TimestampR\ttimestamp\x12\x1d\n" +
+	"\n" +
+	"txn_anchor\x18\x06 \x01(\fR\ttxnAnchor\"y\n" +
 	"\x10WriteIntentError\x122\n" +
 	"\aintents\x18\x01 \x03(\v2\x18.ducklingdb.proto.IntentR\aintents\x121\n" +
 	"\x05above\x18\x02 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x05above\"^\n" +
@@ -952,7 +1031,8 @@ const file_internal_proto_data_proto_rawDesc = "" +
 	"\x13SnapshotTooOldError\x12D\n" +
 	"\x0fretry_timestamp\x18\x01 \x01(\v2\x1b.ducklingdb.proto.TimestampR\x0eretryTimestamp\"\x0f\n" +
 	"\rTxnRetryError\"\x11\n" +
-	"\x0fPushFailedError*4\n" +
+	"\x0fPushFailedError\"\x14\n" +
+	"\x12KeyNotInRangeError*4\n" +
 	"\tTxnStatus\x12\v\n" +
 	"\aPENDING\x10\x00\x12\r\n" +
 	"\tCOMMITTED\x10\x01\x12\v\n" +
@@ -974,7 +1054,7 @@ func file_internal_proto_data_proto_rawDescGZIP() []byte {
 }
 
 var file_internal_proto_data_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_internal_proto_data_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_internal_proto_data_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_internal_proto_data_proto_goTypes = []any{
 	(TxnStatus)(0),              // 0: ducklingdb.proto.TxnStatus
 	(Isolation)(0),              // 1: ducklingdb.proto.Isolation
@@ -990,7 +1070,8 @@ var file_internal_proto_data_proto_goTypes = []any{
 	(*SnapshotTooOldError)(nil), // 11: ducklingdb.proto.SnapshotTooOldError
 	(*TxnRetryError)(nil),       // 12: ducklingdb.proto.TxnRetryError
 	(*PushFailedError)(nil),     // 13: ducklingdb.proto.PushFailedError
-	nil,                         // 14: ducklingdb.proto.TxnMeta.ObservedEntry
+	(*KeyNotInRangeError)(nil),  // 14: ducklingdb.proto.KeyNotInRangeError
+	nil,                         // 15: ducklingdb.proto.TxnMeta.ObservedEntry
 }
 var file_internal_proto_data_proto_depIdxs = []int32{
 	1,  // 0: ducklingdb.proto.TxnMeta.isolation:type_name -> ducklingdb.proto.Isolation
@@ -998,7 +1079,7 @@ var file_internal_proto_data_proto_depIdxs = []int32{
 	2,  // 2: ducklingdb.proto.TxnMeta.read_timestamp:type_name -> ducklingdb.proto.Timestamp
 	2,  // 3: ducklingdb.proto.TxnMeta.write_timestamp:type_name -> ducklingdb.proto.Timestamp
 	2,  // 4: ducklingdb.proto.TxnMeta.max_timestamp:type_name -> ducklingdb.proto.Timestamp
-	14, // 5: ducklingdb.proto.TxnMeta.observed:type_name -> ducklingdb.proto.TxnMeta.ObservedEntry
+	15, // 5: ducklingdb.proto.TxnMeta.observed:type_name -> ducklingdb.proto.TxnMeta.ObservedEntry
 	0,  // 6: ducklingdb.proto.TxnRecord.status:type_name -> ducklingdb.proto.TxnStatus
 	2,  // 7: ducklingdb.proto.TxnRecord.write_timestamp:type_name -> ducklingdb.proto.Timestamp
 	2,  // 8: ducklingdb.proto.TxnRecord.heartbeat:type_name -> ducklingdb.proto.Timestamp
@@ -1009,18 +1090,19 @@ var file_internal_proto_data_proto_depIdxs = []int32{
 	11, // 13: ducklingdb.proto.Error.snapshot_too_old:type_name -> ducklingdb.proto.SnapshotTooOldError
 	12, // 14: ducklingdb.proto.Error.txn_retry:type_name -> ducklingdb.proto.TxnRetryError
 	13, // 15: ducklingdb.proto.Error.push_failed:type_name -> ducklingdb.proto.PushFailedError
-	2,  // 16: ducklingdb.proto.Intent.txn_active_since:type_name -> ducklingdb.proto.Timestamp
-	2,  // 17: ducklingdb.proto.Intent.timestamp:type_name -> ducklingdb.proto.Timestamp
-	8,  // 18: ducklingdb.proto.WriteIntentError.intents:type_name -> ducklingdb.proto.Intent
-	2,  // 19: ducklingdb.proto.WriteIntentError.above:type_name -> ducklingdb.proto.Timestamp
-	2,  // 20: ducklingdb.proto.WriteTooOldError.existing_timestamp:type_name -> ducklingdb.proto.Timestamp
-	2,  // 21: ducklingdb.proto.SnapshotTooOldError.retry_timestamp:type_name -> ducklingdb.proto.Timestamp
-	2,  // 22: ducklingdb.proto.TxnMeta.ObservedEntry.value:type_name -> ducklingdb.proto.Timestamp
-	23, // [23:23] is the sub-list for method output_type
-	23, // [23:23] is the sub-list for method input_type
-	23, // [23:23] is the sub-list for extension type_name
-	23, // [23:23] is the sub-list for extension extendee
-	0,  // [0:23] is the sub-list for field type_name
+	14, // 16: ducklingdb.proto.Error.key_not_in_range:type_name -> ducklingdb.proto.KeyNotInRangeError
+	2,  // 17: ducklingdb.proto.Intent.txn_active_since:type_name -> ducklingdb.proto.Timestamp
+	2,  // 18: ducklingdb.proto.Intent.timestamp:type_name -> ducklingdb.proto.Timestamp
+	8,  // 19: ducklingdb.proto.WriteIntentError.intents:type_name -> ducklingdb.proto.Intent
+	2,  // 20: ducklingdb.proto.WriteIntentError.above:type_name -> ducklingdb.proto.Timestamp
+	2,  // 21: ducklingdb.proto.WriteTooOldError.existing_timestamp:type_name -> ducklingdb.proto.Timestamp
+	2,  // 22: ducklingdb.proto.SnapshotTooOldError.retry_timestamp:type_name -> ducklingdb.proto.Timestamp
+	2,  // 23: ducklingdb.proto.TxnMeta.ObservedEntry.value:type_name -> ducklingdb.proto.Timestamp
+	24, // [24:24] is the sub-list for method output_type
+	24, // [24:24] is the sub-list for method input_type
+	24, // [24:24] is the sub-list for extension type_name
+	24, // [24:24] is the sub-list for extension extendee
+	0,  // [0:24] is the sub-list for field type_name
 }
 
 func init() { file_internal_proto_data_proto_init() }
@@ -1034,6 +1116,7 @@ func file_internal_proto_data_proto_init() {
 		(*Error_SnapshotTooOld)(nil),
 		(*Error_TxnRetry)(nil),
 		(*Error_PushFailed)(nil),
+		(*Error_KeyNotInRange)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -1041,7 +1124,7 @@ func file_internal_proto_data_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_proto_data_proto_rawDesc), len(file_internal_proto_data_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   13,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

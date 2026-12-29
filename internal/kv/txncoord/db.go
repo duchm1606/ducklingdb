@@ -26,16 +26,16 @@ const (
 	// another node. A leader that has lost its followers does not answer.
 	attemptTimeout = 3 * time.Second
 	maxBackoff     = 250 * time.Millisecond
-	// cleanupTimeout bounds the removal of a finished transaction's intents. Any that
-	// remain are dealt with by whoever needs the key.
+	// cleanupTimeout bounds the removal of a finished transaction's intents and record.
+	// Intents that remain are dealt with by whoever needs the key.
 	cleanupTimeout = 10 * time.Second
 )
 
 // ErrClosed is returned once the DB has been closed.
 var ErrClosed = errors.New("txncoord: database is closed")
 
-// Sender delivers a batch to a node that can serve it. An error means that it is
-// unknown whether the batch took effect.
+// Sender delivers a batch to whoever can serve it; see router.Router.Batch. An error
+// means that it is unknown whether the batch took effect.
 type Sender interface {
 	Batch(ctx context.Context, req *pb.BatchRequest) (*pb.BatchResponse, error)
 }
@@ -47,6 +47,7 @@ type DB struct {
 
 	ctx     context.Context
 	cancel  context.CancelFunc
+	mu      sync.Mutex // so that nothing is added to cleanup once ctx is canceled
 	cleanup sync.WaitGroup
 }
 
@@ -57,9 +58,11 @@ func NewDB(sender Sender, clock *hlc.Clock) *DB {
 }
 
 // Close abandons all transactions, as a crash would, and waits for background work
-// to stop.
+// to stop. Transactions that are still in use fail with ErrClosed.
 func (db *DB) Close() {
+	db.mu.Lock()
 	db.cancel()
+	db.mu.Unlock()
 	db.cleanup.Wait()
 }
 
@@ -114,7 +117,7 @@ func (db *DB) begin(isolation pb.Isolation, priority int32) *Txn {
 	return &Txn{
 		db:      db,
 		validAt: now,
-		writes:  make(map[string]struct{}),
+		writes:  make(map[string]hlc.Timestamp),
 		meta: &pb.TxnMeta{
 			Id:             id,
 			Isolation:      isolation,
@@ -130,16 +133,19 @@ func (db *DB) begin(isolation pb.Isolation, priority int32) *Txn {
 // send delivers a batch and returns the answer, repeating it for as long as there is
 // none. Everything a coordinator sends can be repeated safely.
 //
-// lost reports whether an attempt went unanswered. It may still be on its way, and
-// take effect at any time from now on.
-func (db *DB) send(ctx context.Context, req *pb.BatchRequest) (resp *pb.BatchResponse, lost bool, err error) {
+// If an attempt went unanswered, it may still be on its way, and take effect at any time
+// until the clock says lost. That is zero if there was none.
+func (db *DB) send(ctx context.Context, req *pb.BatchRequest) (resp *pb.BatchResponse, lost hlc.Timestamp, err error) {
 	for backoff := 10 * time.Millisecond; ; backoff = min(2*backoff, maxBackoff) {
-		resp, err = db.attempt(ctx, req)
+		deadline := db.clock.Now()
+		deadline.WallTime += int64(attemptTimeout)
+		resp, err = db.attempt(ctx, req, deadline)
 		if err == nil {
 			db.clock.Update(pb.ToHLC(resp.Now))
 			return resp, lost, nil
 		}
-		lost = true
+		lost = deadline
+		lost.WallTime += int64(db.clock.MaxOffset()) // whoever gets it goes by another clock
 		if permanent(err) {
 			return nil, lost, err
 		}
@@ -153,11 +159,19 @@ func (db *DB) send(ctx context.Context, req *pb.BatchRequest) (resp *pb.BatchRes
 	}
 }
 
-func (db *DB) attempt(ctx context.Context, req *pb.BatchRequest) (*pb.BatchResponse, error) {
+func (db *DB) attempt(ctx context.Context, req *pb.BatchRequest, deadline hlc.Timestamp) (*pb.BatchResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, attemptTimeout)
 	defer cancel()
 	defer context.AfterFunc(db.ctx, cancel)()
-	return db.sender.Batch(ctx, req)
+	return db.sender.Batch(ctx, &pb.BatchRequest{
+		Header:   &pb.Header{Txn: req.Header.Txn, Deadline: pb.FromHLC(deadline)},
+		Requests: req.Requests,
+	})
+}
+
+// until returns how long it takes for the clock to reach ts.
+func (db *DB) until(ts hlc.Timestamp) time.Duration {
+	return time.Duration(ts.WallTime - db.clock.Now().WallTime)
 }
 
 // permanent reports whether err is about the request rather than about reaching
@@ -173,6 +187,11 @@ func permanent(err error) bool {
 
 // inBackground runs fn unless the DB is closed, which also cancels fn's context.
 func (db *DB) inBackground(fn func(ctx context.Context)) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.ctx.Err() != nil {
+		return
+	}
 	db.cleanup.Go(func() {
 		ctx, cancel := context.WithTimeout(db.ctx, cleanupTimeout)
 		defer cancel()

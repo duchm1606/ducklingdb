@@ -6,15 +6,11 @@ import (
 	"google.golang.org/grpc"
 )
 
-// MaxMessageBytes is the ceiling for a single gRPC message in either direction.
-//
-// It exists because a Raft MsgSnap carries the entire state-machine snapshot in
-// one message (see kvserver.serializeEngineState). gRPC's default 4 MiB limit
-// would make any snapshot past that size fail — and the send error was
-// historically discarded, stranding the receiving follower permanently and
-// silently. 64 MiB matches the M5 range-split threshold that will bound how
-// large a single range's snapshot can get, so no legitimate snapshot exceeds it.
-const MaxMessageBytes = 64 << 20 // 64 MiB
+// MaxMessageBytes is the ceiling for a single gRPC message in either direction. The
+// largest are batches of a transaction that writes a lot at once, and the Raft entries that
+// come of them. gRPC's default of 4 MiB would be too little. A statement that needs more
+// than this fails; snapshots are sent in pieces.
+const MaxMessageBytes = 64 << 20
 
 type Server struct {
 	grpcServer *grpc.Server

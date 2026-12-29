@@ -5,6 +5,7 @@ package ducklingdb.proto;
 option go_package = "github.com/duchm1606/ducklingdb/internal/proto";
 
 import "internal/proto/data.proto";
+import "internal/proto/metadata.proto";
 
 // Header applies to every request in a batch.
 message Header {
@@ -13,6 +14,12 @@ message Header {
   // response says where it ended up.
   Timestamp timestamp = 1;
   TxnMeta txn = 2;
+  // The range that holds the keys. If unset, the node that gets the batch finds out,
+  // and passes it on.
+  int64 range_id = 3;
+  // A leader does not take the batch on later than this. So when an answer has not come,
+  // the sender still knows that from some moment on none of its attempts is under way.
+  Timestamp deadline = 4;
 }
 
 // --- Individual request/response types ---
@@ -38,6 +45,8 @@ message DeleteRequest {
 
 message DeleteResponse {}
 
+// ScanRequest reads the pairs in [start_key, end_key) in order. It may stop anywhere,
+// and does so at the end of a range at the latest.
 message ScanRequest {
   bytes start_key = 1;
   bytes end_key = 2;
@@ -46,6 +55,8 @@ message ScanRequest {
 
 message ScanResponse {
   repeated KeyValue rows = 1;
+  // Where to go on. Unset if there is nothing left.
+  bytes resume_key = 2;
 }
 
 // RefreshRequest checks that nothing in [start_key, end_key) has changed between
@@ -68,7 +79,8 @@ message HeartbeatTxnResponse {
 }
 
 // EndTxnRequest commits or aborts the header's transaction and, at the same
-// instant, resolves the intents it may have on keys. Repeating it is safe.
+// instant, resolves those of the intents it may have on keys that are on the same
+// range as its record. Repeating it is safe.
 message EndTxnRequest {
   bool commit = 1;
   repeated bytes keys = 2;
@@ -76,6 +88,9 @@ message EndTxnRequest {
 
 message EndTxnResponse {
   Timestamp commit_timestamp = 1;
+  // The range on which intents have been resolved.
+  bytes start_key = 2;
+  bytes end_key = 3;
 }
 
 // PushTxnRequest gets a transaction whose intent is in the way to give way. One
@@ -105,6 +120,10 @@ message ResolveIntentRequest {
   bytes txn_id = 2;
   TxnStatus status = 3;
   Timestamp timestamp = 4;
+  // Set by anyone but the transaction itself: if this takes an intent of an aborted
+  // transaction away, leave a record of that. The transaction must not read the key
+  // and find that its own write has disappeared.
+  bool leave_record = 5;
 }
 
 message ResolveIntentResponse {}
@@ -151,29 +170,29 @@ message ResponseUnion {
   }
 }
 
-// BatchRequest bundles KV operations. They execute in order, each seeing the
-// effects of the previous ones, and either all of them take effect or none.
+// BatchRequest bundles KV operations. On each range they execute in order, each
+// seeing the effects of the previous ones, and either all of them take effect or none.
 message BatchRequest {
   Header header = 1;
   repeated RequestUnion requests = 2;
 }
 
 // BatchResponse contains one response per request, in order, unless error or
-// not_leader is set.
+// misrouted is set.
+//
+// A batch for several ranges may succeed on some and fail on others. Then error is set,
+// and only the requests that were executed have a value in their response.
 message BatchResponse {
   repeated ResponseUnion responses = 1;
   Error error = 2;
-  // Set (with responses empty) when this node is not the leader. The client
-  // should redirect to leader_address.
-  NotLeaderError not_leader = 3;
+  Misrouted misrouted = 3;
   // Where the writes were placed, which may be above what was asked for.
   Timestamp write_timestamp = 4;
-  // The clock reading to remember in TxnMeta.observed, and whose it is.
-  int32 node_id = 5;
-  Timestamp observed = 6;
+  // Clock readings to remember in TxnMeta.observed.
+  map<int32, Timestamp> observed = 5;
   // The leader's clock when it answered. Passing it on keeps a client that talks
   // to several nodes from seeing time run backwards.
-  Timestamp now = 7;
+  Timestamp now = 6;
 }
 
 // Command is one entry of the Raft log.
@@ -181,13 +200,24 @@ message Command {
   // The leader's clock when it proposed the command. Replicas judge by it, not by
   // their own clocks, whether a transaction has expired.
   Timestamp now = 1;
+  // One of these is set.
   BatchRequest batch = 2;
+  DescriptorChange change = 3;
 }
 
-// NotLeaderError tells a client that reached a non-leader where the leader is,
-// so it can redirect rather than guess. Under M4's leader-is-leaseholder
-// simplification the leader is the only replica that serves reads and writes.
-message NotLeaderError {
-  uint64 leader_node_id = 1;  // 0 if no leader is currently known
-  string leader_address = 2;  // resolved via gossip; empty if unknown
+// DescriptorChange replaces the range's descriptor. It has no effect unless the
+// generation of the new one is the next after the current one.
+message DescriptorChange {
+  RangeDescriptor range = 1;
+  // If set, the range is split, and this new one takes over the rest of its keys. It
+  // starts out with a replica wherever the old one has one.
+  RangeDescriptor split_off = 2;
+}
+
+// Misrouted says that a batch was not executed because the node it was sent to does
+// not lead the range, or because the range does not hold the keys. The rest is what the
+// node knows about who does.
+message Misrouted {
+  int32 leader_node_id = 1;             // 0 if unknown
+  repeated RangeDescriptor ranges = 2;  // may replace what the sender knows about them
 }

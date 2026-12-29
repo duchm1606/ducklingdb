@@ -1,15 +1,16 @@
-package kvserver
+package kvserver_test
 
 import (
 	"context"
 	"errors"
-	"sync/atomic"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/duchm1606/ducklingdb/internal/keys"
+	"github.com/duchm1606/ducklingdb/internal/kv/kvserver"
+	"github.com/duchm1606/ducklingdb/internal/kv/kvtest"
 	pb "github.com/duchm1606/ducklingdb/internal/proto"
-	"github.com/duchm1606/ducklingdb/internal/raft"
-	"github.com/duchm1606/ducklingdb/internal/storage/lsm"
 	"github.com/duchm1606/ducklingdb/internal/util/hlc"
 	"google.golang.org/protobuf/proto"
 )
@@ -17,40 +18,25 @@ import (
 // These tests play the part of a transaction's coordinator, so that they can stop
 // at any point, or do what a real one never would.
 
-// newReplicaWithClock returns a started replica that takes the time from wall.
-func newReplicaWithClock(t *testing.T, id uint64, peers []uint64, wall hlc.WallClock, send func([]raft.Message)) *Replica {
-	t.Helper()
-	eng, err := lsm.OpenLSM(lsm.LSMOptions{Dir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { eng.Close() })
-	logStorage := raft.NewLSMLogStorage(eng)
-	r := NewReplica(id, raft.NewRawNode(id, peers, logStorage), logStorage, eng, hlc.NewClock(wall, 500*time.Millisecond), send)
-	t.Cleanup(r.Stop)
-	return r
-}
-
 // newLeader returns the leader of a group of one, and the clock it runs on.
-func newLeader(t *testing.T) (*Replica, *hlc.ManualClock) {
+func newLeader(t *testing.T) (leader, *hlc.ManualClock) {
 	t.Helper()
 	wall := hlc.NewManualClock(time.Now().UnixNano())
-	r := newReplicaWithClock(t, 1, []uint64{1}, wall, func([]raft.Message) {})
-	r.Start()
-	waitLeaderSingle(t, r)
-	return r, wall
+	c := kvtest.New(t, kvtest.Options{Wall: func(int32) hlc.WallClock { return wall }})
+	return leaderOf(c), wall
 }
 
-// begin returns a transaction whose last byte of the ID is also its priority.
-func begin(r *Replica, id byte) *pb.TxnMeta {
+// begin returns a transaction whose last byte of the ID is also its priority. Its record
+// is not at any of the keys that the tests write.
+func begin(r leader, id byte) *pb.TxnMeta {
 	now := pb.FromHLC(r.clock.Now())
 	return &pb.TxnMeta{
-		Id: []byte{15: id}, Priority: int32(id), ActiveSince: now,
+		Id: []byte{15: id}, Priority: int32(id), ActiveSince: now, Anchor: []byte("record"),
 		ReadTimestamp: now, WriteTimestamp: now, MaxTimestamp: now,
 	}
 }
 
-func sendTxn(t *testing.T, r *Replica, txn *pb.TxnMeta, reqs ...*pb.RequestUnion) *pb.BatchResponse {
+func sendTxn(t *testing.T, r leader, txn *pb.TxnMeta, reqs ...*pb.RequestUnion) *pb.BatchResponse {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -66,7 +52,7 @@ func sendTxn(t *testing.T, r *Replica, txn *pb.TxnMeta, reqs ...*pb.RequestUnion
 	return resp
 }
 
-func mustSendTxn(t *testing.T, r *Replica, txn *pb.TxnMeta, reqs ...*pb.RequestUnion) *pb.BatchResponse {
+func mustSendTxn(t *testing.T, r leader, txn *pb.TxnMeta, reqs ...*pb.RequestUnion) *pb.BatchResponse {
 	t.Helper()
 	resp := sendTxn(t, r, txn, reqs...)
 	if resp.Error != nil {
@@ -88,7 +74,7 @@ func resolve(txn *pb.TxnMeta, status pb.TxnStatus, at *pb.Timestamp, key string)
 		Key: []byte(key), TxnId: txn.Id, Status: status, Timestamp: at}}}
 }
 
-func wantGet(t *testing.T, r *Replica, key, want string) {
+func wantGet(t *testing.T, r leader, key, want string) {
 	t.Helper()
 	resp, err := send(t, r, get(key))
 	if err != nil || resp.Error != nil {
@@ -146,7 +132,7 @@ func TestWriterWaitsForLockAndIsWokenByCommit(t *testing.T) {
 	select {
 	case <-done:
 		t.Fatal("wrote over the intent of a running transaction with a higher priority")
-	case <-time.After(3 * pushDelay):
+	case <-time.After(3 * kvserver.PushDelay):
 	}
 
 	mustSendTxn(t, r, holder, commit("k"))
@@ -192,7 +178,7 @@ func TestIntentsOfCommittedTransactionAreResolvedByReaders(t *testing.T) {
 
 func TestAbandonedTransactionIsAbortedOnceItExpires(t *testing.T) {
 	r, wall := newLeader(t)
-	proposePut(t, r, []byte("k"), []byte("old"))
+	mustPut(t, r, "k", "old")
 	txn := begin(r, 100)
 	mustSendTxn(t, r, txn, put("k", "abandoned"))
 	heartbeat := &pb.RequestUnion{Value: &pb.RequestUnion_HeartbeatTxn{HeartbeatTxn: &pb.HeartbeatTxnRequest{}}}
@@ -203,11 +189,11 @@ func TestAbandonedTransactionIsAbortedOnceItExpires(t *testing.T) {
 		_, err := r.Send(ctx, &pb.BatchRequest{Requests: []*pb.RequestUnion{put("k", "new")}})
 		return err
 	}
-	// A heartbeat gives it another TxnExpiry from that moment.
-	wall.Increment(int64(TxnExpiry) - 1)
+	// A heartbeat gives it another kvserver.TxnExpiry from that moment.
+	wall.Increment(int64(kvserver.TxnExpiry) - 1)
 	mustSendTxn(t, r, txn, heartbeat)
-	wall.Increment(int64(TxnExpiry) - 1)
-	if err := overwrite(3 * pushDelay); !errors.Is(err, context.DeadlineExceeded) {
+	wall.Increment(int64(kvserver.TxnExpiry) - 1)
+	if err := overwrite(3 * kvserver.PushDelay); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("overwriting a live transaction's intent returned %v", err)
 	}
 	wall.Increment(2)
@@ -226,7 +212,7 @@ func TestExpiredTransactionWithoutRecordCannotCommit(t *testing.T) {
 	r, wall := newLeader(t)
 	txn := begin(r, 1)
 	mustSendTxn(t, r, txn, put("k", "abandoned"))
-	wall.Increment(int64(TxnExpiry) + 1)
+	wall.Increment(int64(kvserver.TxnExpiry) + 1)
 	wantGet(t, r, "k", "")
 	for _, late := range []*pb.RequestUnion{put("k", "late"), get("k"), commit()} {
 		if resp := sendTxn(t, r, txn, late); resp.Error.GetTxnRetry() == nil {
@@ -240,7 +226,7 @@ func TestReaderIsNotHeldUpByRunningWriter(t *testing.T) {
 	for _, isolation := range []pb.Isolation{pb.Isolation_SERIALIZABLE, pb.Isolation_SNAPSHOT} {
 		t.Run(isolation.String(), func(t *testing.T) {
 			r, _ := newLeader(t)
-			proposePut(t, r, []byte("k"), []byte("old"))
+			mustPut(t, r, "k", "old")
 			writer := begin(r, 100)
 			writer.Isolation = isolation
 			mustSendTxn(t, r, writer, put("k", "new"))
@@ -282,14 +268,14 @@ func TestOnePushServesAllReadersWaiting(t *testing.T) {
 	first, second := begin(r, 1), begin(r, 2)
 	mustSendTxn(t, r, first, get("k"))
 
-	applied := r.AppliedIndex()
+	written := r.Written()
 	start := time.Now()
 	mustSendTxn(t, r, second, get("k"))
-	if waited := time.Since(start); waited >= pushDelay {
+	if waited := time.Since(start); waited >= kvserver.PushDelay {
 		t.Errorf("the second reader waited for %s, although the writer was already out of its way", waited)
 	}
-	if now := r.AppliedIndex(); now != applied {
-		t.Errorf("the second read took %d replicated commands, want none", now-applied)
+	if r.Written() != written {
+		t.Error("the second read took a replicated command")
 	}
 }
 
@@ -304,7 +290,7 @@ func TestReaderPassesAllIntentsInItsWayAtOnce(t *testing.T) {
 		Scan: &pb.ScanRequest{StartKey: []byte("a"), EndKey: []byte("b")}}}); err != nil || resp.Error != nil {
 		t.Fatalf("scan: %v, %v", err, resp.GetError())
 	}
-	if took := time.Since(start); took > writers/2*pushDelay {
+	if took := time.Since(start); took > writers/2*kvserver.PushDelay {
 		t.Errorf("the scan took %s; it seems to have waited for %d transactions one after another", took, writers)
 	}
 }
@@ -317,12 +303,12 @@ func TestWriteOverUnseenChangeLeavesNoIntent(t *testing.T) {
 			r, _ := newLeader(t)
 			txn := begin(r, 100)
 			txn.Isolation = isolation
-			proposePut(t, r, []byte("k"), []byte("theirs"))
+			mustPut(t, r, "k", "theirs")
 
 			if resp := sendTxn(t, r, txn, put("k", "mine")); resp.Error.GetSnapshotTooOld() == nil {
 				t.Fatalf("got %v, want to be told to move the snapshot", resp)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 3*pushDelay)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*kvserver.PushDelay)
 			defer cancel()
 			if resp, err := r.Send(ctx, &pb.BatchRequest{Requests: []*pb.RequestUnion{put("k", "third")}}); err != nil || resp.Error != nil {
 				t.Errorf("somebody else's write: %v, %v", err, resp.GetError())
@@ -369,13 +355,13 @@ func TestUncertaintyEndsAtTheLeadersClock(t *testing.T) {
 	// Written before the transaction first came here, at a later timestamp than its
 	// own: it may have known about it.
 	wall.Increment(1000)
-	proposePut(t, r, []byte("k"), []byte("v"))
+	mustPut(t, r, "k", "v")
 	resp := sendTxn(t, r, txn, get("k"))
 	retry := resp.Error.GetSnapshotTooOld().GetRetryTimestamp()
 	if retry == nil {
 		t.Fatalf("got %v, want an uncertainty error", resp)
 	}
-	txn.Observed = map[int32]*pb.Timestamp{resp.NodeId: resp.Observed}
+	txn.Observed = resp.Observed
 	txn.ReadTimestamp, txn.WriteTimestamp = retry, retry
 	if resp := mustSendTxn(t, r, txn, get("k")); string(resp.Responses[0].GetGet().GetValue().GetRawBytes()) != "v" {
 		t.Errorf("got %v after the retry, want v", resp)
@@ -383,62 +369,36 @@ func TestUncertaintyEndsAtTheLeadersClock(t *testing.T) {
 
 	// Written afterwards: certainly unknown to it, though still within the window.
 	wall.Increment(1000)
-	proposePut(t, r, []byte("k"), []byte("later"))
+	mustPut(t, r, "k", "later")
 	if resp := mustSendTxn(t, r, txn, get("k")); string(resp.Responses[0].GetGet().GetValue().GetRawBytes()) != "v" {
 		t.Errorf("got %v, want the value of the snapshot", resp)
 	}
-}
-
-// slowTransport can hold back log entries while heartbeats keep flowing.
-type slowTransport struct {
-	*gatedTransport
-	holdEntries atomic.Bool
-}
-
-func (tr *slowTransport) send(msgs []raft.Message) {
-	for _, m := range msgs {
-		if !tr.holdEntries.Load() || len(m.Entries) == 0 {
-			tr.gatedTransport.send([]raft.Message{m})
-		}
-	}
-}
-
-func newSlowGroup(t *testing.T) *slowTransport {
-	t.Helper()
-	tr := &slowTransport{gatedTransport: newGatedTransport()}
-	for id := uint64(1); id <= 3; id++ {
-		tr.replicas[id] = newReplicaWithClock(t, id, []uint64{1, 2, 3}, hlc.SystemWallClock(), tr.send)
-	}
-	for _, r := range tr.replicas {
-		r.Start()
-	}
-	return tr
 }
 
 // When its caller gives up, a write that is already in the log goes on. A read at a
 // higher timestamp has to wait for it, or it would miss a value below its own
 // timestamp that then appears.
 func TestAbandonedWriteStillBlocksReads(t *testing.T) {
-	tr := newSlowGroup(t)
-	leader := waitForLeader(t, tr.gatedTransport, 5*time.Second)
-	proposePut(t, leader, []byte("k"), []byte("old"))
+	c := kvtest.New(t, kvtest.Options{Nodes: 3})
+	r := leaderOf(c)
+	mustPut(t, r, "k", "old")
 
-	tr.holdEntries.Store(true)
+	c.Filter(func(_, _ int32, m *pb.RaftMessage) bool { return len(m.Entries) == 0 }) // heartbeats keep flowing
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	_, err := leader.Send(ctx, &pb.BatchRequest{Requests: []*pb.RequestUnion{put("k", "new")}})
+	_, err := r.Send(ctx, &pb.BatchRequest{Requests: []*pb.RequestUnion{put("k", "new")}})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("the write returned %v before it was replicated", err)
 	}
-	time.AfterFunc(200*time.Millisecond, func() { tr.holdEntries.Store(false) })
-	wantGet(t, leader, "k", "new")
+	time.AfterFunc(200*time.Millisecond, func() { c.Filter(nil) })
+	wantGet(t, r, "k", "new")
 }
 
 // Whoever leads next must not write below a read its predecessor has served, even
 // if its own clock is behind.
 func TestNewLeaderWritesAboveReadsOfItsPredecessor(t *testing.T) {
-	tr := newSlowGroup(t)
-	old := waitForLeader(t, tr.gatedTransport, 5*time.Second)
+	c := kvtest.New(t, kvtest.Options{Nodes: 3})
+	old := leaderOf(c)
 	before := old.clock.Now()
 
 	// The read's timestamp comes from a node whose clock is far ahead.
@@ -449,14 +409,8 @@ func TestNewLeaderWritesAboveReadsOfItsPredecessor(t *testing.T) {
 		t.Fatalf("read: %v, %v", err, resp.GetError())
 	}
 
-	tr.partition(old.id)
-	var next *Replica
-	for deadline := time.Now().Add(5 * time.Second); next == nil; time.Sleep(10 * time.Millisecond) {
-		if next = currentLeader(tr.gatedTransport); time.Now().After(deadline) {
-			t.Fatal("no new leader")
-		}
-	}
-	resp, err = next.Send(context.Background(), &pb.BatchRequest{
+	c.Partition(old.node.ID)
+	resp, err = leaderOf(c).Send(context.Background(), &pb.BatchRequest{
 		Header: &pb.Header{Timestamp: pb.FromHLC(before)}, Requests: []*pb.RequestUnion{put("k", "v")}})
 	if err != nil || resp.Error != nil {
 		t.Fatalf("write: %v, %v", err, resp.GetError())
@@ -464,4 +418,91 @@ func TestNewLeaderWritesAboveReadsOfItsPredecessor(t *testing.T) {
 	if at := pb.ToHLC(resp.WriteTimestamp); !readAt.Less(at) {
 		t.Errorf("the new leader wrote at %v, although the key had been read at %v", at, readAt)
 	}
+}
+
+// A transaction remembers what the clock of a node said when it first came there. Later
+// that node can take over a range, with values that were already there, but which it had
+// not heard of. These are as uncertain as on any other node.
+func TestUncertaintyIncludesWhatALeaderHasInherited(t *testing.T) {
+	c := kvtest.New(t, kvtest.Options{Nodes: 3, Wall: func(node int32) hlc.WallClock {
+		if node == 2 {
+			return kvtest.Skew(300 * time.Millisecond)
+		}
+		return hlc.SystemWallClock()
+	}})
+	c.Split("m", 2)
+	for attempt := range 20 {
+		c.MoveLeader(1, 1)
+		c.MoveLeader(2, 2)
+		key := fmt.Sprint("x", attempt)
+		reader, writer := leaderOfRange(c, 1), leaderOfRange(c, 2)
+		c.Partition(1)                    // but not for so long that it would no longer lead
+		time.Sleep(40 * time.Millisecond) // so that the clock of node 2 gets ahead again
+		mustPut(t, writer, key, "v")
+		txn := begin(reader, 1) // begins after the write, although its clock says otherwise
+		txn.MaxTimestamp = pb.FromHLC(hlc.Timestamp{WallTime: txn.ReadTimestamp.WallTime + int64(kvtest.MaxOffset)})
+		time.AfterFunc(20*time.Millisecond, func() { c.Heal(1) })
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		first, err := reader.Send(ctx, &pb.BatchRequest{Header: &pb.Header{Txn: txn}, Requests: []*pb.RequestUnion{get("a")}})
+		cancel()
+		if err != nil {
+			continue // it was cut off for too long after all
+		}
+		c.MoveLeader(2, 1)
+		txn.Observed = first.Observed
+		resp := sendTxn(t, leaderOfRange(c, 2), txn, get(key))
+		if resp.Error.GetSnapshotTooOld() == nil {
+			t.Errorf("got %v, want to be told of the uncertain value", resp)
+		}
+		return
+	}
+	t.Error("the leader was deposed each time")
+}
+
+// records returns how many records of transactions a node has stored.
+func records(t *testing.T, n *kvtest.Node) (count int) {
+	t.Helper()
+	it, err := n.Engine.NewIterator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer it.Close()
+	all := (keys.Span{}).Engine()[0]
+	for ok := it.Seek(all.Start); ok && all.Contains(it.Key()); ok = it.Next() {
+		count++
+	}
+	return count
+}
+
+// The record of a transaction is on one range, and it may have written to another. When
+// someone aborts it there, it can no longer read what it wrote. It must not mistake that
+// for the truth, and has to find out without asking the range that has the record.
+func TestAbortedTransactionLearnsOfItWhereItHasWritten(t *testing.T) {
+	c := kvtest.New(t, kvtest.Options{})
+	c.Split("m", 2)
+	r := leaderOfRange(c, 2)
+	mustPut(t, r, "x", "old")
+
+	loser, winner := begin(r, 1), begin(r, 2)
+	loser.Anchor = []byte("a")
+	mustSendTxn(t, r, loser, put("x", "loser"))
+	mustSendTxn(t, r, winner, put("x", "winner")) // is more important, and gets it out of the way
+
+	refresh := &pb.RequestUnion{Value: &pb.RequestUnion_Refresh{Refresh: &pb.RefreshRequest{
+		StartKey: []byte("w"), EndKey: []byte("y"), From: loser.ReadTimestamp}}}
+	for name, req := range map[string]*pb.RequestUnion{"get": get("x"), "scan": scan("w", "y"), "refresh": refresh} {
+		if resp := sendTxn(t, r, loser, req); resp.Error.GetTxnRetry() == nil {
+			t.Errorf("%s: the aborted transaction got %v, want to be told", name, resp)
+		}
+	}
+	// When it cleans up, nothing of it is left.
+	mustSendTxn(t, r, winner, commit("x"))
+	before := records(t, r.node)
+	if resp, err := send(t, r, resolve(loser, pb.TxnStatus_ABORTED, nil, "x")); err != nil || resp.Error != nil {
+		t.Fatalf("resolve: %v, %v", err, resp.GetError())
+	}
+	if after := records(t, r.node); after != before-1 {
+		t.Errorf("there are %d records after the transaction has cleaned up, want %d", after, before-1)
+	}
+	wantGet(t, r, "x", "winner")
 }

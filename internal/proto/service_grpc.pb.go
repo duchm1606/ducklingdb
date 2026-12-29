@@ -323,16 +323,19 @@ var GossipService_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	RaftService_Step_FullMethodName = "/ducklingdb.proto.RaftService/Step"
+	RaftService_Step_FullMethodName            = "/ducklingdb.proto.RaftService/Step"
+	RaftService_InstallSnapshot_FullMethodName = "/ducklingdb.proto.RaftService/InstallSnapshot"
 )
 
 // RaftServiceClient is the client API for RaftService service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// RaftService receives Raft protocol messages from peer replicas.
+// RaftService receives Raft protocol messages for the replicas on a node.
 type RaftServiceClient interface {
-	Step(ctx context.Context, in *RaftMessage, opts ...grpc.CallOption) (*RaftMessageResponse, error)
+	Step(ctx context.Context, in *RaftMessageBatch, opts ...grpc.CallOption) (*RaftMessageResponse, error)
+	// InstallSnapshot returns once the snapshot has been installed or refused.
+	InstallSnapshot(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[SnapshotChunk, SnapshotResponse], error)
 }
 
 type raftServiceClient struct {
@@ -343,7 +346,7 @@ func NewRaftServiceClient(cc grpc.ClientConnInterface) RaftServiceClient {
 	return &raftServiceClient{cc}
 }
 
-func (c *raftServiceClient) Step(ctx context.Context, in *RaftMessage, opts ...grpc.CallOption) (*RaftMessageResponse, error) {
+func (c *raftServiceClient) Step(ctx context.Context, in *RaftMessageBatch, opts ...grpc.CallOption) (*RaftMessageResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(RaftMessageResponse)
 	err := c.cc.Invoke(ctx, RaftService_Step_FullMethodName, in, out, cOpts...)
@@ -353,13 +356,28 @@ func (c *raftServiceClient) Step(ctx context.Context, in *RaftMessage, opts ...g
 	return out, nil
 }
 
+func (c *raftServiceClient) InstallSnapshot(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[SnapshotChunk, SnapshotResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &RaftService_ServiceDesc.Streams[0], RaftService_InstallSnapshot_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[SnapshotChunk, SnapshotResponse]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type RaftService_InstallSnapshotClient = grpc.ClientStreamingClient[SnapshotChunk, SnapshotResponse]
+
 // RaftServiceServer is the server API for RaftService service.
 // All implementations must embed UnimplementedRaftServiceServer
 // for forward compatibility.
 //
-// RaftService receives Raft protocol messages from peer replicas.
+// RaftService receives Raft protocol messages for the replicas on a node.
 type RaftServiceServer interface {
-	Step(context.Context, *RaftMessage) (*RaftMessageResponse, error)
+	Step(context.Context, *RaftMessageBatch) (*RaftMessageResponse, error)
+	// InstallSnapshot returns once the snapshot has been installed or refused.
+	InstallSnapshot(grpc.ClientStreamingServer[SnapshotChunk, SnapshotResponse]) error
 	mustEmbedUnimplementedRaftServiceServer()
 }
 
@@ -370,8 +388,11 @@ type RaftServiceServer interface {
 // pointer dereference when methods are called.
 type UnimplementedRaftServiceServer struct{}
 
-func (UnimplementedRaftServiceServer) Step(context.Context, *RaftMessage) (*RaftMessageResponse, error) {
+func (UnimplementedRaftServiceServer) Step(context.Context, *RaftMessageBatch) (*RaftMessageResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Step not implemented")
+}
+func (UnimplementedRaftServiceServer) InstallSnapshot(grpc.ClientStreamingServer[SnapshotChunk, SnapshotResponse]) error {
+	return status.Error(codes.Unimplemented, "method InstallSnapshot not implemented")
 }
 func (UnimplementedRaftServiceServer) mustEmbedUnimplementedRaftServiceServer() {}
 func (UnimplementedRaftServiceServer) testEmbeddedByValue()                     {}
@@ -395,7 +416,7 @@ func RegisterRaftServiceServer(s grpc.ServiceRegistrar, srv RaftServiceServer) {
 }
 
 func _RaftService_Step_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(RaftMessage)
+	in := new(RaftMessageBatch)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
@@ -407,10 +428,17 @@ func _RaftService_Step_Handler(srv interface{}, ctx context.Context, dec func(in
 		FullMethod: RaftService_Step_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(RaftServiceServer).Step(ctx, req.(*RaftMessage))
+		return srv.(RaftServiceServer).Step(ctx, req.(*RaftMessageBatch))
 	}
 	return interceptor(ctx, in, info, handler)
 }
+
+func _RaftService_InstallSnapshot_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(RaftServiceServer).InstallSnapshot(&grpc.GenericServerStream[SnapshotChunk, SnapshotResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type RaftService_InstallSnapshotServer = grpc.ClientStreamingServer[SnapshotChunk, SnapshotResponse]
 
 // RaftService_ServiceDesc is the grpc.ServiceDesc for RaftService service.
 // It's only intended for direct use with grpc.RegisterService,
@@ -424,6 +452,12 @@ var RaftService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _RaftService_Step_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "InstallSnapshot",
+			Handler:       _RaftService_InstallSnapshot_Handler,
+			ClientStreams: true,
+		},
+	},
 	Metadata: "internal/proto/service.proto",
 }

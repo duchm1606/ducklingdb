@@ -34,6 +34,8 @@ type TxnMeta struct {
 	// Seq orders the writes of one transaction, so that a delayed duplicate of
 	// an earlier write cannot overwrite a later one.
 	Seq int32 `json:"seq,omitempty"`
+	// Anchor is the key that leads to the transaction's record.
+	Anchor []byte `json:"anchor,omitempty"`
 }
 
 // MVCCMetadata is the per-key index entry. It lives at the unversioned key
@@ -46,17 +48,11 @@ type TxnMeta struct {
 //     to that transaction, and every older version is committed.
 //   - Deleted is true iff the newest version is a tombstone.
 type MVCCMetadata struct {
-	Timestamp   hlc.Timestamp `json:"ts"`
-	Deleted     bool          `json:"del,omitempty"`
-	Txn         *TxnMeta      `json:"txn,omitempty"`
-	KeyBytes    int64         `json:"kb,omitempty"`
-	ValBytes    int64         `json:"vb,omitempty"`
-	InlineValue []byte        `json:"inline,omitempty"`
-}
-
-// IsInline reports whether m holds an inline (unversioned) value.
-func (m *MVCCMetadata) IsInline() bool {
-	return m.InlineValue != nil
+	Timestamp hlc.Timestamp `json:"ts"`
+	Deleted   bool          `json:"del,omitempty"`
+	Txn       *TxnMeta      `json:"txn,omitempty"`
+	KeyBytes  int64         `json:"kb,omitempty"`
+	ValBytes  int64         `json:"vb,omitempty"`
 }
 
 // HasIntent reports whether m describes an outstanding write intent.

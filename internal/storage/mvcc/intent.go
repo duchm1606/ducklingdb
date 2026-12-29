@@ -17,7 +17,8 @@ const (
 	TxnAborted
 )
 
-// MVCCResolveWriteIntent resolves an intent left by a transaction on key.
+// MVCCResolveWriteIntent resolves the intent that a transaction may have on key, and
+// reports whether there was one.
 //
 // On commit: the intent becomes a regular committed version. If commitTimestamp
 // differs from the intent's original timestamp, the version is rewritten at
@@ -31,36 +32,18 @@ func MVCCResolveWriteIntent(
 	txnID TxnID,
 	status TxnStatus,
 	commitTimestamp hlc.Timestamp,
-) error {
-	// Step 1: Read and validate metadata.
-	metaKey := EncodeMeta(key)
-	metaVal, err := engine.Get(metaKey)
-	if errors.Is(err, storage.ErrKeyNotFound) {
-		return nil // no metadata → nothing to resolve
+) (found bool, _ error) {
+	meta, err := readMeta(engine, key)
+	if err != nil || !meta.intentOf(&txnID) {
+		return false, err
 	}
-	if err != nil {
-		return err
-	}
-
-	meta, err := DecodeMetadata(metaVal)
-	if err != nil {
-		return err
-	}
-
-	// The intent must belong to this transaction.
-	if !meta.HasIntent() || meta.Txn.ID != txnID {
-		return nil // not our intent → nothing to do
-	}
-
-	intentTimestamp := meta.Timestamp
-
 	switch status {
 	case TxnCommitted:
-		return resolveCommit(engine, key, metaKey, meta, intentTimestamp, commitTimestamp)
+		return true, resolveCommit(engine, key, EncodeMeta(key), meta, meta.Timestamp, commitTimestamp)
 	case TxnAborted:
-		return resolveAbort(engine, key, metaKey, intentTimestamp)
+		return true, resolveAbort(engine, key, EncodeMeta(key), meta.Timestamp)
 	default:
-		return fmt.Errorf("mvcc: unknown txn status %d", status)
+		return true, fmt.Errorf("mvcc: unknown txn status %d", status)
 	}
 }
 

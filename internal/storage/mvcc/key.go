@@ -1,100 +1,60 @@
 package mvcc
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 
+	"github.com/duchm1606/ducklingdb/internal/keys"
 	"github.com/duchm1606/ducklingdb/internal/util/hlc"
 )
 
 // MVCC key layout:
 //
-//	<escaped raw key> 0x00 0x01                                  — metadata
-//	<escaped raw key> 0x00 0x01 <wall_time_desc:8> <logical_desc:4> — one version
+//	<escaped raw key>                                     — metadata
+//	<escaped raw key> <wall_time_desc:8> <logical_desc:4> — one version
 //
-// Every 0x00 in the raw key is escaped as 0x00 0xff. So the terminator cannot occur
-// inside the key, and encoded keys sort exactly like raw ones: where one key ends and
-// another goes on, 0x00 0x01 sorts before both 0x00 0xff and any other byte. No key,
-// whatever it contains, can end up among the versions of another.
+// See keys.Escape for how that keeps the versions of different keys apart, whatever the
+// keys contain.
 //
 // Timestamps are bit-complemented, so that newer versions of a key come before older
 // ones, and Seek(Encode(key, T)) finds the newest version not above T.
 
-const (
-	escapeByte     = 0x00
-	escapedZero    = 0xff
-	terminatorByte = 0x01
+// tsSize is the size of an encoded timestamp: 8 for WallTime, 4 for Logical.
+const tsSize = 12
 
-	// tsSize is the size of an encoded timestamp: 8 for WallTime, 4 for Logical.
-	tsSize = 12
-)
-
-// MVCCKey is a raw key + HLC timestamp. The zero Timestamp represents an
-// "inline" key (metadata or untimed value).
+// MVCCKey is a raw key and the timestamp of one of its versions.
 type MVCCKey struct {
 	Key       []byte
 	Timestamp hlc.Timestamp
 }
 
-// Encode serializes k. An inline key (zero timestamp) is encoded as metadata.
+// Encode returns the engine key of a version.
 func Encode(k MVCCKey) []byte {
-	out := encodeKey(k.Key, tsSize)
-	if k.Timestamp.IsEmpty() {
-		return out
-	}
+	out := keys.Escape(k.Key)
 	n := len(out)
-	out = out[:n+tsSize]
+	out = append(out, make([]byte, tsSize)...)
 	encodeTimestampDesc(out[n:], k.Timestamp)
 	return out
 }
 
 // EncodeMeta returns the engine key of the metadata for a raw key. It sorts before
 // all versions of the key.
-func EncodeMeta(key []byte) []byte { return encodeKey(key, 0) }
+func EncodeMeta(key []byte) []byte { return keys.Escape(key) }
 
-// encodeKey escapes and terminates key, leaving room for extra more bytes.
-func encodeKey(key []byte, extra int) []byte {
-	out := make([]byte, 0, len(key)+bytes.Count(key, []byte{escapeByte})+2+extra)
-	for _, b := range key {
-		out = append(out, b)
-		if b == escapeByte {
-			out = append(out, escapedZero)
-		}
-	}
-	return append(out, escapeByte, terminatorByte)
-}
-
-// Decode parses an encoded MVCC key. Returns the raw key, timestamp, and
-// whether the key was a versioned entry (true) or metadata (false).
+// Decode parses an engine key. It returns whether the key is that of a version (true)
+// or of metadata (false).
 func Decode(encoded []byte) (MVCCKey, bool, error) {
-	key := make([]byte, 0, len(encoded))
-	for i := 0; i < len(encoded); i++ {
-		if encoded[i] != escapeByte {
-			key = append(key, encoded[i])
-			continue
-		}
-		i++
-		if i == len(encoded) {
-			break
-		}
-		switch encoded[i] {
-		case escapedZero:
-			key = append(key, 0)
-		case terminatorByte:
-			switch suffix := encoded[i+1:]; len(suffix) {
-			case 0:
-				return MVCCKey{Key: key}, false, nil
-			case tsSize:
-				return MVCCKey{Key: key, Timestamp: decodeTimestampDesc(suffix)}, true, nil
-			default:
-				return MVCCKey{}, false, fmt.Errorf("mvcc: key %q has a suffix of %d bytes", encoded, len(suffix))
-			}
-		default:
-			return MVCCKey{}, false, fmt.Errorf("mvcc: key %q has an invalid escape at %d", encoded, i)
-		}
+	key, suffix, ok := keys.Unescape(encoded)
+	switch {
+	case !ok:
+		return MVCCKey{}, false, fmt.Errorf("mvcc: %q is not an escaped key", encoded)
+	case len(suffix) == 0:
+		return MVCCKey{Key: key}, false, nil
+	case len(suffix) == tsSize:
+		return MVCCKey{Key: key, Timestamp: decodeTimestampDesc(suffix)}, true, nil
+	default:
+		return MVCCKey{}, false, fmt.Errorf("mvcc: key %q has a suffix of %d bytes", encoded, len(suffix))
 	}
-	return MVCCKey{}, false, fmt.Errorf("mvcc: key %q has no terminator", encoded)
 }
 
 // encodeTimestampDesc writes ts into dst (length must be 12) with each byte

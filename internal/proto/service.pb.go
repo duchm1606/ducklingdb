@@ -411,9 +411,10 @@ const file_internal_proto_service_proto_rawDesc = "" +
 	"\tHeartbeat\x12\x1d.ducklingdb.proto.PingRequest\x1a\x1e.ducklingdb.proto.PingResponse\"\x00\x12e\n" +
 	"\x0eAllocateNodeID\x12'.ducklingdb.proto.AllocateNodeIDRequest\x1a(.ducklingdb.proto.AllocateNodeIDResponse\"\x002a\n" +
 	"\rGossipService\x12P\n" +
-	"\x06Gossip\x12\x1f.ducklingdb.proto.GossipMessage\x1a\x1f.ducklingdb.proto.GossipMessage\"\x00(\x010\x012]\n" +
-	"\vRaftService\x12N\n" +
-	"\x04Step\x12\x1d.ducklingdb.proto.RaftMessage\x1a%.ducklingdb.proto.RaftMessageResponse\"\x00B0Z.github.com/duchm1606/ducklingdb/internal/protob\x06proto3"
+	"\x06Gossip\x12\x1f.ducklingdb.proto.GossipMessage\x1a\x1f.ducklingdb.proto.GossipMessage\"\x00(\x010\x012\xbe\x01\n" +
+	"\vRaftService\x12S\n" +
+	"\x04Step\x12\".ducklingdb.proto.RaftMessageBatch\x1a%.ducklingdb.proto.RaftMessageResponse\"\x00\x12Z\n" +
+	"\x0fInstallSnapshot\x12\x1f.ducklingdb.proto.SnapshotChunk\x1a\".ducklingdb.proto.SnapshotResponse\"\x00(\x01B0Z.github.com/duchm1606/ducklingdb/internal/protob\x06proto3"
 
 var (
 	file_internal_proto_service_proto_rawDescOnce sync.Once
@@ -439,9 +440,11 @@ var file_internal_proto_service_proto_goTypes = []any{
 	nil,                            // 7: ducklingdb.proto.GossipMessage.HighWaterEntry
 	(*Timestamp)(nil),              // 8: ducklingdb.proto.Timestamp
 	(*BatchRequest)(nil),           // 9: ducklingdb.proto.BatchRequest
-	(*RaftMessage)(nil),            // 10: ducklingdb.proto.RaftMessage
-	(*BatchResponse)(nil),          // 11: ducklingdb.proto.BatchResponse
-	(*RaftMessageResponse)(nil),    // 12: ducklingdb.proto.RaftMessageResponse
+	(*RaftMessageBatch)(nil),       // 10: ducklingdb.proto.RaftMessageBatch
+	(*SnapshotChunk)(nil),          // 11: ducklingdb.proto.SnapshotChunk
+	(*BatchResponse)(nil),          // 12: ducklingdb.proto.BatchResponse
+	(*RaftMessageResponse)(nil),    // 13: ducklingdb.proto.RaftMessageResponse
+	(*SnapshotResponse)(nil),       // 14: ducklingdb.proto.SnapshotResponse
 }
 var file_internal_proto_service_proto_depIdxs = []int32{
 	8,  // 0: ducklingdb.proto.PingRequest.server_time:type_name -> ducklingdb.proto.Timestamp
@@ -453,14 +456,16 @@ var file_internal_proto_service_proto_depIdxs = []int32{
 	2,  // 6: ducklingdb.proto.Internal.Heartbeat:input_type -> ducklingdb.proto.PingRequest
 	0,  // 7: ducklingdb.proto.Internal.AllocateNodeID:input_type -> ducklingdb.proto.AllocateNodeIDRequest
 	5,  // 8: ducklingdb.proto.GossipService.Gossip:input_type -> ducklingdb.proto.GossipMessage
-	10, // 9: ducklingdb.proto.RaftService.Step:input_type -> ducklingdb.proto.RaftMessage
-	11, // 10: ducklingdb.proto.Internal.Batch:output_type -> ducklingdb.proto.BatchResponse
-	3,  // 11: ducklingdb.proto.Internal.Heartbeat:output_type -> ducklingdb.proto.PingResponse
-	1,  // 12: ducklingdb.proto.Internal.AllocateNodeID:output_type -> ducklingdb.proto.AllocateNodeIDResponse
-	5,  // 13: ducklingdb.proto.GossipService.Gossip:output_type -> ducklingdb.proto.GossipMessage
-	12, // 14: ducklingdb.proto.RaftService.Step:output_type -> ducklingdb.proto.RaftMessageResponse
-	10, // [10:15] is the sub-list for method output_type
-	5,  // [5:10] is the sub-list for method input_type
+	10, // 9: ducklingdb.proto.RaftService.Step:input_type -> ducklingdb.proto.RaftMessageBatch
+	11, // 10: ducklingdb.proto.RaftService.InstallSnapshot:input_type -> ducklingdb.proto.SnapshotChunk
+	12, // 11: ducklingdb.proto.Internal.Batch:output_type -> ducklingdb.proto.BatchResponse
+	3,  // 12: ducklingdb.proto.Internal.Heartbeat:output_type -> ducklingdb.proto.PingResponse
+	1,  // 13: ducklingdb.proto.Internal.AllocateNodeID:output_type -> ducklingdb.proto.AllocateNodeIDResponse
+	5,  // 14: ducklingdb.proto.GossipService.Gossip:output_type -> ducklingdb.proto.GossipMessage
+	13, // 15: ducklingdb.proto.RaftService.Step:output_type -> ducklingdb.proto.RaftMessageResponse
+	14, // 16: ducklingdb.proto.RaftService.InstallSnapshot:output_type -> ducklingdb.proto.SnapshotResponse
+	11, // [11:17] is the sub-list for method output_type
+	5,  // [5:11] is the sub-list for method input_type
 	5,  // [5:5] is the sub-list for extension type_name
 	5,  // [5:5] is the sub-list for extension extendee
 	0,  // [0:5] is the sub-list for field type_name

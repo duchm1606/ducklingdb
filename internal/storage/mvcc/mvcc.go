@@ -131,8 +131,10 @@ type ReadOptions struct {
 	// MaxTimestamp is the upper end of the reader's uncertainty window; see
 	// UncertaintyError. Zero means the reader is certain of its timestamp.
 	MaxTimestamp hlc.Timestamp
-	// MaxKeys limits how many results a scan returns. Zero means no limit.
-	MaxKeys int64
+	// MaxKeys and MaxBytes end a scan as soon as there are so many results, or as soon
+	// as they are that large. Zero means no limit.
+	MaxKeys  int64
+	MaxBytes int
 }
 
 // limit is the highest timestamp at which a version can matter to the read.
@@ -155,23 +157,12 @@ func MVCCGet(engine storage.Engine, key []byte, timestamp hlc.Timestamp, opts Re
 		return nil, err
 	}
 
-	// Inline values live outside the version history, at timestamp zero.
-	if timestamp.IsEmpty() {
-		if meta.IsInline() {
-			return bytes.Clone(meta.InlineValue), nil
-		}
-		return nil, storage.ErrKeyNotFound
-	}
-
 	limit := opts.limit(timestamp)
 	own := meta.intentOf(opts.Txn)
 	if own || (!meta.HasIntent() && meta.Timestamp.LessEq(limit)) {
 		// The version we need is the newest one, so no iterator is required.
 		if !own && timestamp.Less(meta.Timestamp) {
 			return nil, &UncertaintyError{bytes.Clone(key), timestamp, opts.MaxTimestamp, meta.Timestamp}
-		}
-		if meta.Timestamp.IsEmpty() {
-			return nil, storage.ErrKeyNotFound // only an inline value
 		}
 		raw, err := engine.Get(Encode(MVCCKey{Key: key, Timestamp: meta.Timestamp}))
 		if err != nil {
@@ -229,16 +220,7 @@ func readBelow(iter storage.Iterator, key []byte, timestamp, limit hlc.Timestamp
 
 // MVCCPut writes a new version of key at timestamp. If txn is non-nil the write is
 // an intent, invisible to others until the transaction commits.
-//
-// The zero timestamp stores an inline value instead: a single, unversioned one.
 func MVCCPut(engine storage.Engine, key []byte, timestamp hlc.Timestamp, value []byte, txn *TxnMeta) error {
-	if timestamp.IsEmpty() {
-		return writeMeta(engine, key, MVCCMetadata{
-			InlineValue: append([]byte{}, value...),
-			KeyBytes:    int64(len(key)),
-			ValBytes:    int64(len(value)),
-		})
-	}
 	return writeVersion(engine, key, timestamp, encodeMVCCValue(value), txn)
 }
 
@@ -246,11 +228,6 @@ func MVCCPut(engine storage.Engine, key []byte, timestamp hlc.Timestamp, value [
 // rules as MVCCPut.
 func MVCCDelete(engine storage.Engine, key []byte, timestamp hlc.Timestamp, txn *TxnMeta) error {
 	return writeVersion(engine, key, timestamp, encodeMVCCTombstone(), txn)
-}
-
-// MVCCDeleteInline removes an inline value.
-func MVCCDeleteInline(engine storage.Engine, key []byte) error {
-	return engine.Delete(EncodeMeta(key))
 }
 
 // readMeta returns the metadata of key, which is zero if the key has never existed.
@@ -331,12 +308,13 @@ type KeyValue struct {
 	Value []byte
 }
 
-// MVCCScan returns the key-value pairs in [start, end) visible at timestamp. A nil
-// end means the end of the keyspace. If other transactions' intents are in the
-// way, the error lists all of them.
-func MVCCScan(engine storage.Engine, start, end []byte, timestamp hlc.Timestamp, opts ReadOptions) ([]KeyValue, error) {
-	var results []KeyValue
+// MVCCScan returns the key-value pairs in [start, end) visible at timestamp. An empty
+// end means the end of the keyspace. If a limit stopped the scan, resume is where to go
+// on, and nil otherwise. If other transactions' intents are in the way, the error lists
+// all of them.
+func MVCCScan(engine storage.Engine, start, end []byte, timestamp hlc.Timestamp, opts ReadOptions) (results []KeyValue, resume []byte, _ error) {
 	var intents []Intent
+	size := 0
 	limit := opts.limit(timestamp)
 	err := forEachKey(engine, start, end, func(iter storage.Iterator, key []byte, meta MVCCMetadata) (bool, error) {
 		var value []byte
@@ -357,15 +335,19 @@ func MVCCScan(engine storage.Engine, start, end []byte, timestamp hlc.Timestamp,
 			return false, err
 		}
 		results = append(results, KeyValue{Key: key, Value: value})
-		return opts.MaxKeys == 0 || int64(len(results)) < opts.MaxKeys, nil
+		size += len(key) + len(value)
+		if opts.MaxKeys > 0 && int64(len(results)) >= opts.MaxKeys || opts.MaxBytes > 0 && size >= opts.MaxBytes {
+			resume = append(bytes.Clone(key), 0)
+		}
+		return resume == nil, nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(intents) > 0 {
-		return nil, &WriteIntentError{Intents: intents}
+		return nil, nil, &WriteIntentError{Intents: intents}
 	}
-	return results, nil
+	return results, resume, nil
 }
 
 // MVCCChanged reports whether anyone other than txn has committed a write to
@@ -420,7 +402,7 @@ func forEachKey(engine storage.Engine, start, end []byte,
 	defer iter.Close()
 
 	if len(start) == 0 {
-		start = []byte{0} // node-local keys sort before this; see package keys
+		start = []byte{0} // there is no empty key; what sorts before this has no versions
 	}
 	for ok := iter.Seek(EncodeMeta(start)); ok; {
 		at, versioned, err := Decode(iter.Key())
@@ -431,7 +413,7 @@ func forEachKey(engine storage.Engine, start, end []byte,
 			ok = iter.Next()
 			continue
 		}
-		if end != nil && bytes.Compare(at.Key, end) >= 0 {
+		if len(end) > 0 && bytes.Compare(at.Key, end) >= 0 {
 			return nil
 		}
 		meta, err := DecodeMetadata(iter.Value())

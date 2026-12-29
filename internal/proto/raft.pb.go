@@ -135,64 +135,11 @@ func (x *RaftSnapshotMetadata) GetTerm() uint64 {
 	return 0
 }
 
-// RaftSnapshot is a state-machine snapshot transported on MsgSnap.
-type RaftSnapshot struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Metadata      *RaftSnapshotMetadata  `protobuf:"bytes,1,opt,name=metadata,proto3" json:"metadata,omitempty"`
-	Data          []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *RaftSnapshot) Reset() {
-	*x = RaftSnapshot{}
-	mi := &file_internal_proto_raft_proto_msgTypes[2]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *RaftSnapshot) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*RaftSnapshot) ProtoMessage() {}
-
-func (x *RaftSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_raft_proto_msgTypes[2]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use RaftSnapshot.ProtoReflect.Descriptor instead.
-func (*RaftSnapshot) Descriptor() ([]byte, []int) {
-	return file_internal_proto_raft_proto_rawDescGZIP(), []int{2}
-}
-
-func (x *RaftSnapshot) GetMetadata() *RaftSnapshotMetadata {
-	if x != nil {
-		return x.Metadata
-	}
-	return nil
-}
-
-func (x *RaftSnapshot) GetData() []byte {
-	if x != nil {
-		return x.Data
-	}
-	return nil
-}
-
-// RaftMessage is a Raft protocol message sent between replicas.
+// RaftMessage is a Raft protocol message sent between replicas of a range.
 type RaftMessage struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	RangeId       uint64                 `protobuf:"varint,1,opt,name=range_id,json=rangeId,proto3" json:"range_id,omitempty"`
-	From          uint64                 `protobuf:"varint,2,opt,name=from,proto3" json:"from,omitempty"`
+	RangeId       int64                  `protobuf:"varint,1,opt,name=range_id,json=rangeId,proto3" json:"range_id,omitempty"`
+	From          uint64                 `protobuf:"varint,2,opt,name=from,proto3" json:"from,omitempty"` // replica IDs
 	To            uint64                 `protobuf:"varint,3,opt,name=to,proto3" json:"to,omitempty"`
 	Term          uint64                 `protobuf:"varint,4,opt,name=term,proto3" json:"term,omitempty"`
 	LogTerm       uint64                 `protobuf:"varint,5,opt,name=log_term,json=logTerm,proto3" json:"log_term,omitempty"` // prevLogTerm (MsgApp) or candidate last log term (MsgVote)
@@ -202,16 +149,17 @@ type RaftMessage struct {
 	Reject        bool                   `protobuf:"varint,9,opt,name=reject,proto3" json:"reject,omitempty"`
 	RejectHint    uint64                 `protobuf:"varint,10,opt,name=reject_hint,json=rejectHint,proto3" json:"reject_hint,omitempty"` // follower's last log index for fast nextIndex backtrack
 	Entries       []*RaftEntry           `protobuf:"bytes,11,rep,name=entries,proto3" json:"entries,omitempty"`
-	Snapshot      *RaftSnapshot          `protobuf:"bytes,12,opt,name=snapshot,proto3" json:"snapshot,omitempty"`               // populated for MsgSnap
+	Snapshot      *RaftSnapshotMetadata  `protobuf:"bytes,12,opt,name=snapshot,proto3" json:"snapshot,omitempty"`               // populated for MsgSnap
 	ReadSeq       uint64                 `protobuf:"varint,13,opt,name=read_seq,json=readSeq,proto3" json:"read_seq,omitempty"` // ReadIndex request being confirmed (MsgHeartbeat, echoed in its response)
-	Clock         *Timestamp             `protobuf:"bytes,14,opt,name=clock,proto3" json:"clock,omitempty"`                     // sender's clock, see kvserver.Replica.Step
+	Clock         *Timestamp             `protobuf:"bytes,14,opt,name=clock,proto3" json:"clock,omitempty"`                     // sender's clock, see kvserver.Store.HandleRaftMessages
+	FromNode      int32                  `protobuf:"varint,15,opt,name=from_node,json=fromNode,proto3" json:"from_node,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RaftMessage) Reset() {
 	*x = RaftMessage{}
-	mi := &file_internal_proto_raft_proto_msgTypes[3]
+	mi := &file_internal_proto_raft_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -223,7 +171,7 @@ func (x *RaftMessage) String() string {
 func (*RaftMessage) ProtoMessage() {}
 
 func (x *RaftMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_raft_proto_msgTypes[3]
+	mi := &file_internal_proto_raft_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -236,10 +184,10 @@ func (x *RaftMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RaftMessage.ProtoReflect.Descriptor instead.
 func (*RaftMessage) Descriptor() ([]byte, []int) {
-	return file_internal_proto_raft_proto_rawDescGZIP(), []int{3}
+	return file_internal_proto_raft_proto_rawDescGZIP(), []int{2}
 }
 
-func (x *RaftMessage) GetRangeId() uint64 {
+func (x *RaftMessage) GetRangeId() int64 {
 	if x != nil {
 		return x.RangeId
 	}
@@ -316,7 +264,7 @@ func (x *RaftMessage) GetEntries() []*RaftEntry {
 	return nil
 }
 
-func (x *RaftMessage) GetSnapshot() *RaftSnapshot {
+func (x *RaftMessage) GetSnapshot() *RaftSnapshotMetadata {
 	if x != nil {
 		return x.Snapshot
 	}
@@ -337,7 +285,59 @@ func (x *RaftMessage) GetClock() *Timestamp {
 	return nil
 }
 
-// RaftMessageResponse is the empty acknowledgement from Step RPC.
+func (x *RaftMessage) GetFromNode() int32 {
+	if x != nil {
+		return x.FromNode
+	}
+	return 0
+}
+
+// RaftMessageBatch is everything one node has to tell another at the moment.
+type RaftMessageBatch struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Messages      []*RaftMessage         `protobuf:"bytes,1,rep,name=messages,proto3" json:"messages,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RaftMessageBatch) Reset() {
+	*x = RaftMessageBatch{}
+	mi := &file_internal_proto_raft_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RaftMessageBatch) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RaftMessageBatch) ProtoMessage() {}
+
+func (x *RaftMessageBatch) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_raft_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RaftMessageBatch.ProtoReflect.Descriptor instead.
+func (*RaftMessageBatch) Descriptor() ([]byte, []int) {
+	return file_internal_proto_raft_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *RaftMessageBatch) GetMessages() []*RaftMessage {
+	if x != nil {
+		return x.Messages
+	}
+	return nil
+}
+
+// RaftMessageResponse is the empty acknowledgement from the Step RPC.
 type RaftMessageResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -374,23 +374,171 @@ func (*RaftMessageResponse) Descriptor() ([]byte, []int) {
 	return file_internal_proto_raft_proto_rawDescGZIP(), []int{4}
 }
 
+// SnapshotChunk is one piece of a snapshot of a range in transit.
+type SnapshotChunk struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// In the first chunk only.
+	Message       *RaftMessage     `protobuf:"bytes,1,opt,name=message,proto3" json:"message,omitempty"`
+	Range         *RangeDescriptor `protobuf:"bytes,2,opt,name=range,proto3" json:"range,omitempty"`
+	Entries       []*EngineEntry   `protobuf:"bytes,3,rep,name=entries,proto3" json:"entries,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotChunk) Reset() {
+	*x = SnapshotChunk{}
+	mi := &file_internal_proto_raft_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotChunk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotChunk) ProtoMessage() {}
+
+func (x *SnapshotChunk) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_raft_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotChunk.ProtoReflect.Descriptor instead.
+func (*SnapshotChunk) Descriptor() ([]byte, []int) {
+	return file_internal_proto_raft_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *SnapshotChunk) GetMessage() *RaftMessage {
+	if x != nil {
+		return x.Message
+	}
+	return nil
+}
+
+func (x *SnapshotChunk) GetRange() *RangeDescriptor {
+	if x != nil {
+		return x.Range
+	}
+	return nil
+}
+
+func (x *SnapshotChunk) GetEntries() []*EngineEntry {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
+// EngineEntry is a pair of the storage engine, as it is.
+type EngineEntry struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Key           []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Value         []byte                 `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EngineEntry) Reset() {
+	*x = EngineEntry{}
+	mi := &file_internal_proto_raft_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EngineEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EngineEntry) ProtoMessage() {}
+
+func (x *EngineEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_raft_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EngineEntry.ProtoReflect.Descriptor instead.
+func (*EngineEntry) Descriptor() ([]byte, []int) {
+	return file_internal_proto_raft_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *EngineEntry) GetKey() []byte {
+	if x != nil {
+		return x.Key
+	}
+	return nil
+}
+
+func (x *EngineEntry) GetValue() []byte {
+	if x != nil {
+		return x.Value
+	}
+	return nil
+}
+
+type SnapshotResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotResponse) Reset() {
+	*x = SnapshotResponse{}
+	mi := &file_internal_proto_raft_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotResponse) ProtoMessage() {}
+
+func (x *SnapshotResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_raft_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotResponse.ProtoReflect.Descriptor instead.
+func (*SnapshotResponse) Descriptor() ([]byte, []int) {
+	return file_internal_proto_raft_proto_rawDescGZIP(), []int{7}
+}
+
 var File_internal_proto_raft_proto protoreflect.FileDescriptor
 
 const file_internal_proto_raft_proto_rawDesc = "" +
 	"\n" +
-	"\x19internal/proto/raft.proto\x12\x10ducklingdb.proto\x1a\x19internal/proto/data.proto\"I\n" +
+	"\x19internal/proto/raft.proto\x12\x10ducklingdb.proto\x1a\x19internal/proto/data.proto\x1a\x1dinternal/proto/metadata.proto\"I\n" +
 	"\tRaftEntry\x12\x12\n" +
 	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x14\n" +
 	"\x05index\x18\x02 \x01(\x04R\x05index\x12\x12\n" +
 	"\x04data\x18\x03 \x01(\fR\x04data\"@\n" +
 	"\x14RaftSnapshotMetadata\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x04R\x05index\x12\x12\n" +
-	"\x04term\x18\x02 \x01(\x04R\x04term\"f\n" +
-	"\fRaftSnapshot\x12B\n" +
-	"\bmetadata\x18\x01 \x01(\v2&.ducklingdb.proto.RaftSnapshotMetadataR\bmetadata\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\"\xb7\x03\n" +
+	"\x04term\x18\x02 \x01(\x04R\x04term\"\xdc\x03\n" +
 	"\vRaftMessage\x12\x19\n" +
-	"\brange_id\x18\x01 \x01(\x04R\arangeId\x12\x12\n" +
+	"\brange_id\x18\x01 \x01(\x03R\arangeId\x12\x12\n" +
 	"\x04from\x18\x02 \x01(\x04R\x04from\x12\x0e\n" +
 	"\x02to\x18\x03 \x01(\x04R\x02to\x12\x12\n" +
 	"\x04term\x18\x04 \x01(\x04R\x04term\x12\x19\n" +
@@ -402,11 +550,22 @@ const file_internal_proto_raft_proto_rawDesc = "" +
 	"\vreject_hint\x18\n" +
 	" \x01(\x04R\n" +
 	"rejectHint\x125\n" +
-	"\aentries\x18\v \x03(\v2\x1b.ducklingdb.proto.RaftEntryR\aentries\x12:\n" +
-	"\bsnapshot\x18\f \x01(\v2\x1e.ducklingdb.proto.RaftSnapshotR\bsnapshot\x12\x19\n" +
+	"\aentries\x18\v \x03(\v2\x1b.ducklingdb.proto.RaftEntryR\aentries\x12B\n" +
+	"\bsnapshot\x18\f \x01(\v2&.ducklingdb.proto.RaftSnapshotMetadataR\bsnapshot\x12\x19\n" +
 	"\bread_seq\x18\r \x01(\x04R\areadSeq\x121\n" +
-	"\x05clock\x18\x0e \x01(\v2\x1b.ducklingdb.proto.TimestampR\x05clock\"\x15\n" +
-	"\x13RaftMessageResponseB0Z.github.com/duchm1606/ducklingdb/internal/protob\x06proto3"
+	"\x05clock\x18\x0e \x01(\v2\x1b.ducklingdb.proto.TimestampR\x05clock\x12\x1b\n" +
+	"\tfrom_node\x18\x0f \x01(\x05R\bfromNode\"M\n" +
+	"\x10RaftMessageBatch\x129\n" +
+	"\bmessages\x18\x01 \x03(\v2\x1d.ducklingdb.proto.RaftMessageR\bmessages\"\x15\n" +
+	"\x13RaftMessageResponse\"\xba\x01\n" +
+	"\rSnapshotChunk\x127\n" +
+	"\amessage\x18\x01 \x01(\v2\x1d.ducklingdb.proto.RaftMessageR\amessage\x127\n" +
+	"\x05range\x18\x02 \x01(\v2!.ducklingdb.proto.RangeDescriptorR\x05range\x127\n" +
+	"\aentries\x18\x03 \x03(\v2\x1d.ducklingdb.proto.EngineEntryR\aentries\"5\n" +
+	"\vEngineEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value\"\x12\n" +
+	"\x10SnapshotResponseB0Z.github.com/duchm1606/ducklingdb/internal/protob\x06proto3"
 
 var (
 	file_internal_proto_raft_proto_rawDescOnce sync.Once
@@ -420,25 +579,32 @@ func file_internal_proto_raft_proto_rawDescGZIP() []byte {
 	return file_internal_proto_raft_proto_rawDescData
 }
 
-var file_internal_proto_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_internal_proto_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_internal_proto_raft_proto_goTypes = []any{
 	(*RaftEntry)(nil),            // 0: ducklingdb.proto.RaftEntry
 	(*RaftSnapshotMetadata)(nil), // 1: ducklingdb.proto.RaftSnapshotMetadata
-	(*RaftSnapshot)(nil),         // 2: ducklingdb.proto.RaftSnapshot
-	(*RaftMessage)(nil),          // 3: ducklingdb.proto.RaftMessage
+	(*RaftMessage)(nil),          // 2: ducklingdb.proto.RaftMessage
+	(*RaftMessageBatch)(nil),     // 3: ducklingdb.proto.RaftMessageBatch
 	(*RaftMessageResponse)(nil),  // 4: ducklingdb.proto.RaftMessageResponse
-	(*Timestamp)(nil),            // 5: ducklingdb.proto.Timestamp
+	(*SnapshotChunk)(nil),        // 5: ducklingdb.proto.SnapshotChunk
+	(*EngineEntry)(nil),          // 6: ducklingdb.proto.EngineEntry
+	(*SnapshotResponse)(nil),     // 7: ducklingdb.proto.SnapshotResponse
+	(*Timestamp)(nil),            // 8: ducklingdb.proto.Timestamp
+	(*RangeDescriptor)(nil),      // 9: ducklingdb.proto.RangeDescriptor
 }
 var file_internal_proto_raft_proto_depIdxs = []int32{
-	1, // 0: ducklingdb.proto.RaftSnapshot.metadata:type_name -> ducklingdb.proto.RaftSnapshotMetadata
-	0, // 1: ducklingdb.proto.RaftMessage.entries:type_name -> ducklingdb.proto.RaftEntry
-	2, // 2: ducklingdb.proto.RaftMessage.snapshot:type_name -> ducklingdb.proto.RaftSnapshot
-	5, // 3: ducklingdb.proto.RaftMessage.clock:type_name -> ducklingdb.proto.Timestamp
-	4, // [4:4] is the sub-list for method output_type
-	4, // [4:4] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	0, // 0: ducklingdb.proto.RaftMessage.entries:type_name -> ducklingdb.proto.RaftEntry
+	1, // 1: ducklingdb.proto.RaftMessage.snapshot:type_name -> ducklingdb.proto.RaftSnapshotMetadata
+	8, // 2: ducklingdb.proto.RaftMessage.clock:type_name -> ducklingdb.proto.Timestamp
+	2, // 3: ducklingdb.proto.RaftMessageBatch.messages:type_name -> ducklingdb.proto.RaftMessage
+	2, // 4: ducklingdb.proto.SnapshotChunk.message:type_name -> ducklingdb.proto.RaftMessage
+	9, // 5: ducklingdb.proto.SnapshotChunk.range:type_name -> ducklingdb.proto.RangeDescriptor
+	6, // 6: ducklingdb.proto.SnapshotChunk.entries:type_name -> ducklingdb.proto.EngineEntry
+	7, // [7:7] is the sub-list for method output_type
+	7, // [7:7] is the sub-list for method input_type
+	7, // [7:7] is the sub-list for extension type_name
+	7, // [7:7] is the sub-list for extension extendee
+	0, // [0:7] is the sub-list for field type_name
 }
 
 func init() { file_internal_proto_raft_proto_init() }
@@ -447,13 +613,14 @@ func file_internal_proto_raft_proto_init() {
 		return
 	}
 	file_internal_proto_data_proto_init()
+	file_internal_proto_metadata_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_proto_raft_proto_rawDesc), len(file_internal_proto_raft_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

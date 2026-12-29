@@ -5,6 +5,7 @@ package ducklingdb.proto;
 option go_package = "github.com/duchm1606/ducklingdb/internal/proto";
 
 import "internal/proto/data.proto";
+import "internal/proto/metadata.proto";
 
 // RaftEntry is one entry in the Raft log, carried over the wire.
 message RaftEntry {
@@ -19,16 +20,10 @@ message RaftSnapshotMetadata {
   uint64 term  = 2; // term of that entry
 }
 
-// RaftSnapshot is a state-machine snapshot transported on MsgSnap.
-message RaftSnapshot {
-  RaftSnapshotMetadata metadata = 1;
-  bytes data = 2;
-}
-
-// RaftMessage is a Raft protocol message sent between replicas.
+// RaftMessage is a Raft protocol message sent between replicas of a range.
 message RaftMessage {
-  uint64 range_id    = 1;
-  uint64 from        = 2;
+  int64  range_id    = 1;
+  uint64 from        = 2;  // replica IDs
   uint64 to          = 3;
   uint64 term        = 4;
   uint64 log_term    = 5;  // prevLogTerm (MsgApp) or candidate last log term (MsgVote)
@@ -38,10 +33,32 @@ message RaftMessage {
   bool   reject      = 9;
   uint64 reject_hint = 10; // follower's last log index for fast nextIndex backtrack
   repeated RaftEntry entries = 11;
-  RaftSnapshot snapshot = 12; // populated for MsgSnap
+  RaftSnapshotMetadata snapshot = 12; // populated for MsgSnap
   uint64 read_seq    = 13; // ReadIndex request being confirmed (MsgHeartbeat, echoed in its response)
-  Timestamp clock    = 14; // sender's clock, see kvserver.Replica.Step
+  Timestamp clock    = 14; // sender's clock, see kvserver.Store.HandleRaftMessages
+  int32  from_node   = 15;
 }
 
-// RaftMessageResponse is the empty acknowledgement from Step RPC.
+// RaftMessageBatch is everything one node has to tell another at the moment.
+message RaftMessageBatch {
+  repeated RaftMessage messages = 1;
+}
+
+// RaftMessageResponse is the empty acknowledgement from the Step RPC.
 message RaftMessageResponse {}
+
+// SnapshotChunk is one piece of a snapshot of a range in transit.
+message SnapshotChunk {
+  // In the first chunk only.
+  RaftMessage message = 1;
+  RangeDescriptor range = 2;
+  repeated EngineEntry entries = 3;
+}
+
+// EngineEntry is a pair of the storage engine, as it is.
+message EngineEntry {
+  bytes key = 1;
+  bytes value = 2;
+}
+
+message SnapshotResponse {}

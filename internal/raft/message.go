@@ -1,7 +1,5 @@
 package raft
 
-import "github.com/duchm1606/ducklingdb/internal/util/hlc"
-
 // StateType is the role of a RawNode.
 type StateType uint8
 
@@ -30,43 +28,30 @@ const (
 	MsgHeartbeatResp                    // heartbeat response
 	MsgProp                             // internal: client proposal
 	MsgSnap                             // InstallSnapshot RPC
-	// MsgPreVote and MsgPreVoteResp MUST stay at the end of this block. The
-	// gRPC transport ships MessageType as a raw uint32 (raft_convert.go casts
-	// both directions), so these ordinals are the wire contract — inserting a
-	// value earlier would renumber MsgSnap et al. and break replicas that
-	// disagree on the numbering.
+	// The numbers go over the wire, so new types belong at the end.
 	MsgPreVote     // PreVote RPC: probe at term+1 without adopting the term
 	MsgPreVoteResp // PreVote response
 )
 
-// SnapshotMetadata describes a snapshot's position in the log.
-// Index is the last log entry covered by the snapshot; Term is that entry's term.
-// After installing a snapshot at (Index, Term), the receiver behaves as if it
-// had committed and applied entries 1..Index, with the snapshot's Data as the
-// resulting state machine state.
+// SnapshotMetadata is the position in the log of a snapshot of the state machine: that of
+// the last entry applied to it. Raft does not deal with the contents.
 type SnapshotMetadata struct {
 	Index uint64
 	Term  uint64
 }
 
-// Snapshot bundles a state-machine snapshot with its metadata.
-// Data is the serialized state-machine bytes; opaque to Raft.
-type Snapshot struct {
-	Metadata SnapshotMetadata
-	Data     []byte
-}
-
-// IsEmpty reports whether s carries no information (zero-value snapshot).
-func (s Snapshot) IsEmpty() bool {
-	return s.Metadata.Index == 0
-}
+// IsEmpty reports whether there is no snapshot.
+func (s SnapshotMetadata) IsEmpty() bool { return s.Index == 0 }
 
 // Entry is one item in the Raft log.
 type Entry struct {
 	Term  uint64
 	Index uint64
-	Data  []byte // nil = no-op (leader election entry)
+	Data  []byte // empty = no-op (leader election entry)
 }
+
+// size is what the entry counts for wherever the volume of the log matters.
+func (e Entry) size() int { return len(e.Data) + 32 }
 
 // Message is a Raft protocol message exchanged between nodes.
 type Message struct {
@@ -79,12 +64,9 @@ type Message struct {
 	Entries    []Entry
 	Commit     uint64 // leaderCommit
 	Reject     bool
-	RejectHint uint64   // follower's last log index (fast backtrack)
-	Snapshot   Snapshot // populated for MsgSnap
-	ReadSeq    uint64   // MsgHeartbeat: latest ReadIndex request; echoed in MsgHeartbeatResp
-
-	// Clock belongs to the host, which sets it when sending. Raft ignores it.
-	Clock hlc.Timestamp
+	RejectHint uint64           // follower's last log index (fast backtrack)
+	Snapshot   SnapshotMetadata // MsgSnap
+	ReadSeq    uint64           // MsgHeartbeat: latest ReadIndex request; echoed in MsgHeartbeatResp
 }
 
 // HardState is durable Raft state that must be persisted before responding to RPCs.
@@ -103,12 +85,12 @@ type SoftState struct {
 // Ready bundles all pending I/O work produced by one Tick or Step.
 // The caller must:
 //  1. Persist HardState (if non-empty)
-//  2. If Snapshot is non-empty, apply it to the state machine, persist via
-//     SaveSnapshot, and compact the log up to Snapshot.Metadata.Index.
+//  2. If Snapshot is non-empty, replace the state machine and the log with it
 //  3. Persist Entries (before sending Messages)
 //  4. Send Messages to peers
 //  5. Apply CommittedEntries to the state machine
 //  6. Call Advance(rd)
+//  7. Send a snapshot to each of NeedSnapshot; see RawNode.StartSnapshot
 //
 // Snapshot and CommittedEntries are mutually exclusive in a single Ready —
 // a snapshot install supersedes any pending committed entries below its index.
@@ -118,11 +100,12 @@ type Ready struct {
 	MustSync         bool
 	SoftState        *SoftState // non-nil only on state/lead change
 	HardState        HardState
-	Snapshot         Snapshot // non-empty when the caller must install a snapshot
-	Entries          []Entry  // unstable entries to persist
+	Snapshot         SnapshotMetadata // of the MsgSnap to be installed
+	Entries          []Entry          // unstable entries to persist
 	Messages         []Message
 	CommittedEntries []Entry
 	ReadStates       []ReadState // reads whose leadership check has passed
+	NeedSnapshot     []uint64    // followers that have to start over from a snapshot
 }
 
 // PrecedesSync reports whether m may be sent before the state that led to it is on
@@ -130,7 +113,7 @@ type Ready struct {
 // safe is decided by a quorum of nodes that have it on disk, and until the leader has,
 // it is just not one of them. Other messages are promises to remember something.
 func (m Message) PrecedesSync() bool {
-	return m.Type == MsgApp || m.Type == MsgHeartbeat || m.Type == MsgSnap
+	return m.Type == MsgApp || m.Type == MsgHeartbeat
 }
 
 // ReadState reports that the read requested as Seq may be served once the state

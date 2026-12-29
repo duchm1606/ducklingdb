@@ -40,6 +40,8 @@ message TxnMeta {
   // value above such a reading was written on that node after the transaction
   // began, so there is nothing uncertain about it.
   map<int32, Timestamp> observed = 9;
+  // The first key it wrote. Its record is kept on the range that holds this key.
+  bytes anchor = 10;
 }
 
 // TxnRecord decides the fate of a transaction: all its intents take effect at the
@@ -47,6 +49,10 @@ message TxnMeta {
 //
 // A record exists only once there is something to say that an intent does not:
 // that the transaction finished, was pushed, or has been running for a while.
+//
+// The one that counts belongs to the transaction's anchor. If somebody else has
+// removed the intent of an aborted transaction from some other key, there is a record
+// for that key, too, in case the transaction does not know yet and comes back to it.
 message TxnRecord {
   TxnStatus status = 1;
   Timestamp write_timestamp = 2;  // commit timestamp, or the lowest one allowed
@@ -78,6 +84,8 @@ message Error {
     TxnRetryError txn_retry = 5;
     // Answers a PushTxnRequest whose target keeps running.
     PushFailedError push_failed = 6;
+    // Handled by the store, which tells the sender where to go instead.
+    KeyNotInRangeError key_not_in_range = 7;
   }
 }
 
@@ -88,6 +96,7 @@ message Intent {
   int32 txn_priority = 3;
   Timestamp txn_active_since = 4;
   Timestamp timestamp = 5;
+  bytes txn_anchor = 6;
 }
 
 message WriteIntentError {
@@ -115,3 +124,5 @@ message SnapshotTooOldError {
 message TxnRetryError {}
 
 message PushFailedError {}
+
+message KeyNotInRangeError {}

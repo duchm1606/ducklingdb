@@ -25,7 +25,7 @@ func TestPsql(t *testing.T) {
 	if err != nil {
 		t.Skip("psql is not installed")
 	}
-	cmd := exec.Command(psql, startNode(t), "--no-psqlrc", "--no-align", "--echo-errors")
+	cmd := exec.Command(psql, startNode(t, 2<<10), "--no-psqlrc", "--no-align", "--echo-errors")
 	cmd.Stdin = strings.NewReader(`
 CREATE TABLE users (id INT PRIMARY KEY, name TEXT, email TEXT);
 INSERT INTO users VALUES (1, 'alice', 'alice@example.com');
@@ -64,7 +64,7 @@ STATEMENT:  SELECT * FROM nosuch;
 }
 
 func TestColumnTypes(t *testing.T) {
-	conn := connect(t, startNode(t))
+	conn := connect(t, startNode(t, 2<<10))
 	res, err := conn.Exec(context.Background(), "SELECT 1, 'x', 1.5, true, NULL").ReadAll()
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +81,7 @@ func TestColumnTypes(t *testing.T) {
 // Statements that read what they write have to be isolated from each other without any
 // help from the client.
 func TestConcurrentUpdatesAddUp(t *testing.T) {
-	url := startNode(t)
+	url := startNode(t, 2<<10)
 	conn := connect(t, url)
 	mustQuery(t, conn, "CREATE TABLE c (id INT PRIMARY KEY, n INT); INSERT INTO c VALUES (1, 0)", "CREATE TABLE\nINSERT 0 1")
 	const clients, updates = 8, 25
@@ -102,7 +102,7 @@ func TestConcurrentUpdatesAddUp(t *testing.T) {
 
 // A transaction that the client controls is not repeated behind its back.
 func TestConflictIsReportedInExplicitTransaction(t *testing.T) {
-	url := startNode(t)
+	url := startNode(t, 2<<10)
 	a, b := connect(t, url), connect(t, url)
 	mustQuery(t, a, "CREATE TABLE c (id INT PRIMARY KEY, n INT); INSERT INTO c VALUES (1, 0)", "CREATE TABLE\nINSERT 0 1")
 	mustQuery(t, a, "BEGIN; SELECT n FROM c", "BEGIN\nn\n0\nSELECT 1")
@@ -121,7 +121,7 @@ func TestConflictIsReportedInExplicitTransaction(t *testing.T) {
 
 // A client that goes away must not leave its locks behind.
 func TestDisconnectUndoesTransaction(t *testing.T) {
-	url := startNode(t)
+	url := startNode(t, 2<<10)
 	a, b := connect(t, url), connect(t, url)
 	mustQuery(t, a, "CREATE TABLE c (id INT PRIMARY KEY)", "CREATE TABLE")
 	mustQuery(t, a, "BEGIN; INSERT INTO c VALUES (1)", "BEGIN\nINSERT 0 1")
@@ -130,7 +130,7 @@ func TestDisconnectUndoesTransaction(t *testing.T) {
 }
 
 func TestCancel(t *testing.T) {
-	url := startNode(t)
+	url := startNode(t, 2<<10)
 	a, b := connect(t, url), connect(t, url)
 	mustQuery(t, a, "CREATE TABLE c (id INT PRIMARY KEY)", "CREATE TABLE")
 	mustQuery(t, a, "BEGIN; INSERT INTO c VALUES (1)", "BEGIN\nINSERT 0 1")
@@ -147,7 +147,7 @@ func TestCancel(t *testing.T) {
 // Most drivers use the extended protocol by default. They should at least be told why
 // they cannot, and stay connected.
 func TestExtendedProtocolIsRefused(t *testing.T) {
-	conn := connect(t, startNode(t))
+	conn := connect(t, startNode(t, 2<<10))
 	err := conn.ExecParams(context.Background(), "SELECT $1", [][]byte{[]byte("1")}, nil, nil, nil).Read().Err
 	var sqlErr *pgconn.PgError
 	if !errors.As(err, &sqlErr) || sqlErr.Code != "0A000" {
@@ -158,7 +158,7 @@ func TestExtendedProtocolIsRefused(t *testing.T) {
 
 // Neither long nor deeply nested statements may bring the node down.
 func TestHugeStatements(t *testing.T) {
-	conn := connect(t, startNode(t))
+	conn := connect(t, startNode(t, 64<<10))
 	mustQuery(t, conn, "CREATE TABLE c (id INT PRIMARY KEY, v TEXT)", "CREATE TABLE")
 	values := make([]string, 20_000)
 	for i := range values {

@@ -8,58 +8,6 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Inline value tests
-// ---------------------------------------------------------------------------
-
-func TestInlineValue_PutAndGet(t *testing.T) {
-	t.Parallel()
-	engine := newTestEngine(t)
-
-	// Write inline value (timestamp=0).
-	if err := MVCCPut(engine, []byte("txn-record"), ts(0, 0), []byte("data"), nil); err != nil {
-		t.Fatal(err)
-	}
-
-	// Read inline value (timestamp=0).
-	got, err := MVCCGet(engine, []byte("txn-record"), ts(0, 0), ReadOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "data" {
-		t.Fatalf("got %q, want %q", got, "data")
-	}
-}
-
-func TestInlineValue_Overwrite(t *testing.T) {
-	t.Parallel()
-	engine := newTestEngine(t)
-
-	MVCCPut(engine, []byte("key"), ts(0, 0), []byte("v1"), nil)
-	MVCCPut(engine, []byte("key"), ts(0, 0), []byte("v2"), nil)
-
-	got, err := MVCCGet(engine, []byte("key"), ts(0, 0), ReadOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "v2" {
-		t.Fatalf("got %q, want %q", got, "v2")
-	}
-}
-
-func TestInlineValue_NotVisibleAtNonZeroTimestamp(t *testing.T) {
-	t.Parallel()
-	engine := newTestEngine(t)
-
-	MVCCPut(engine, []byte("key"), ts(0, 0), []byte("inline"), nil)
-
-	// Reading at a non-zero timestamp should not find the inline value.
-	_, err := MVCCGet(engine, []byte("key"), ts(10, 0), ReadOptions{})
-	if !errors.Is(err, storage.ErrKeyNotFound) {
-		t.Fatalf("expected ErrKeyNotFound for non-zero timestamp, got %v", err)
-	}
-}
-
-// ---------------------------------------------------------------------------
 // GC tests
 // ---------------------------------------------------------------------------
 

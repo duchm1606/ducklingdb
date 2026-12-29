@@ -2,7 +2,6 @@ package gossip
 
 import (
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -10,7 +9,7 @@ import (
 type Info struct {
 	Key       string
 	Value     []byte
-	OrigStamp int64         // monotonic sequence number from the originating node
+	OrigStamp int64         // increases with every info the originating node creates
 	NodeID    int32         // which node created this info
 	TTL       time.Duration // 0 means no expiry
 	CreatedAt time.Time
@@ -27,7 +26,7 @@ type InfoStore struct {
 	mu        sync.RWMutex
 	infos     map[string]*Info
 	highWater map[int32]int64 // nodeID → highest OrigStamp seen from that node
-	seqGen    atomic.Int64
+	lastStamp int64
 }
 
 func NewInfoStore() *InfoStore {
@@ -40,23 +39,23 @@ func NewInfoStore() *InfoStore {
 // AddInfo stores a new info entry originated by nodeID with the next local
 // sequence number. It always overwrites the existing entry for the key.
 func (is *InfoStore) AddInfo(key string, val []byte, ttl time.Duration, nodeID int32) *Info {
-	stamp := is.seqGen.Add(1)
+	is.mu.Lock()
+	defer is.mu.Unlock()
+
+	// The time is part of it so that what a node says after a restart counts as newer than
+	// what it said before.
+	is.lastStamp = max(is.lastStamp+1, time.Now().UnixNano())
 	info := &Info{
 		Key:       key,
 		Value:     val,
-		OrigStamp: stamp,
+		OrigStamp: is.lastStamp,
 		NodeID:    nodeID,
 		TTL:       ttl,
 		CreatedAt: time.Now(),
 	}
 
-	is.mu.Lock()
-	defer is.mu.Unlock()
-
 	is.infos[key] = info
-	if stamp > is.highWater[nodeID] {
-		is.highWater[nodeID] = stamp
-	}
+	is.highWater[nodeID] = is.lastStamp
 	return info
 }
 

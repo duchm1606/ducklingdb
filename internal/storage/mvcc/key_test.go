@@ -65,16 +65,6 @@ func TestEncodeMeta_RoundTrip(t *testing.T) {
 	}
 }
 
-func TestEncode_InlineIsMetadata(t *testing.T) {
-	t.Parallel()
-
-	// Inline key (zero timestamp) must encode identically to EncodeMeta.
-	k := MVCCKey{Key: []byte("hello")}
-	if !bytes.Equal(Encode(k), EncodeMeta(k.Key)) {
-		t.Fatal("inline key should equal metadata encoding")
-	}
-}
-
 func TestOrdering_NewestFirst(t *testing.T) {
 	t.Parallel()
 

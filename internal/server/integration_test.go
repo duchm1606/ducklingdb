@@ -1,11 +1,8 @@
 package server
 
 import (
-	"context"
 	"testing"
 	"time"
-
-	pb "github.com/duchm1606/ducklingdb/internal/proto"
 )
 
 // startNode is a helper that creates and starts a node, registering cleanup.
@@ -48,79 +45,6 @@ func TestThreeNodeCluster(t *testing.T) {
 		if !n.Liveness().IsLive(int32(n.NodeID())) {
 			t.Errorf("node %d should be live", n.NodeID())
 		}
-	}
-}
-
-// TestBatchRequestAcrossNodes verifies that a BatchRequest sent to one node
-// stores a value that can then be retrieved from the same node.
-//
-// It also asserts the write was committed *through Raft* rather than written
-// directly to local MVCC. That assertion is the point: this test previously
-// passed because nodeServer.Batch bypassed Raft entirely, so it was evidence
-// against replication rather than for it.
-//
-// Note these nodes share a cluster via JoinAddrs but do not share a Raft group
-// (no Peers), so each is a one-peer group. Asserting convergence across a real
-// multi-node group needs the Peers harness and belongs with the M4 verification
-// suite.
-func TestBatchRequestAcrossNodes(t *testing.T) {
-	n1 := startNode(t, NodeConfig{Addr: ":0", DataDir: t.TempDir()})
-	n2 := startNode(t, NodeConfig{Addr: ":0", DataDir: t.TempDir(), JoinAddrs: []string{n1.RPCAddr()}})
-	_ = n2
-
-	if !n1.WaitForLeader(5 * time.Second) {
-		t.Fatal("n1 raft group has no leader; writes cannot be committed")
-	}
-
-	conn, err := n1.RPCContext().GRPCDialNode(n1.RPCAddr())
-	if err != nil {
-		t.Fatalf("dial n1: %v", err)
-	}
-	client := pb.NewInternalClient(conn)
-
-	appliedBefore := waitForStableApplied(t, n1, 5*time.Second)
-
-	// Write via n1.
-	putReq := &pb.BatchRequest{
-		Requests: []*pb.RequestUnion{{
-			Value: &pb.RequestUnion_Put{Put: &pb.PutRequest{
-				Key:   []byte("integration-key"),
-				Value: &pb.Value{RawBytes: []byte("integration-value")},
-			}},
-		}},
-	}
-	ctx := context.Background()
-	resp, err := client.Batch(ctx, putReq)
-	if err != nil {
-		t.Fatalf("put RPC: %v", err)
-	}
-	if resp.Error != nil {
-		t.Fatalf("put error: %s", resp.Error.Message)
-	}
-
-	// Exactly one entry: the write under test. `>` would also be satisfied by
-	// the leader's bootstrap no-op landing late.
-	if applied := n1.getReplica().AppliedIndex(); applied != appliedBefore+1 {
-		t.Fatalf("write did not go through the Raft log as exactly one entry: applied %d, want %d",
-			applied, appliedBefore+1)
-	}
-
-	// Read it back.
-	getReq := &pb.BatchRequest{
-		Requests: []*pb.RequestUnion{{
-			Value: &pb.RequestUnion_Get{Get: &pb.GetRequest{Key: []byte("integration-key")}},
-		}},
-	}
-	resp, err = client.Batch(ctx, getReq)
-	if err != nil {
-		t.Fatalf("get RPC: %v", err)
-	}
-	if resp.Error != nil {
-		t.Fatalf("get error: %s", resp.Error.Message)
-	}
-	got := resp.Responses[0].GetGet().GetValue()
-	if got == nil || string(got.RawBytes) != "integration-value" {
-		t.Fatalf("expected %q, got %q", "integration-value", got.GetRawBytes())
 	}
 }
 

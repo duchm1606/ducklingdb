@@ -12,6 +12,31 @@ message NodeDescriptor {
   map<string, string> attrs = 3;   // locality labels, custom tags
 }
 
+// ReplicaDescriptor says that a node has a copy of a range.
+message ReplicaDescriptor {
+  int32 node_id = 1;
+  // Identifies the replica in the range's Raft group. It is never used again, so a
+  // node that leaves the range and comes back is a new member, one that has not made
+  // any promises yet.
+  uint64 replica_id = 2;
+}
+
+// RangeDescriptor says which part of the keyspace a range holds and who has copies.
+//
+// It is a part of the range's replicated state. Copies of it elsewhere, such as the
+// ones by which requests are routed, may be out of date. The range itself refuses
+// requests for keys that it does not hold.
+message RangeDescriptor {
+  int64 range_id = 1;
+  bytes start_key = 2;
+  bytes end_key = 3;  // exclusive; empty for the end of the keyspace
+  repeated ReplicaDescriptor replicas = 4;
+  uint64 next_replica_id = 5;
+  // Increases with every change. Of two descriptors for the same key, the one with
+  // the higher generation is newer, even if they are of different ranges.
+  int64 generation = 6;
+}
+
 // StoreCapacity summarizes a store's resource usage. Gossiped
 // periodically for the allocator (M4) to make placement decisions.
 message StoreCapacity {

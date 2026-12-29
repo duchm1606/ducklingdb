@@ -2,6 +2,7 @@ package mvcc
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/duchm1606/ducklingdb/internal/storage"
@@ -36,13 +37,13 @@ func TestRewrittenIntentLeavesNoTrace(t *testing.T) {
 	}
 
 	eng := write()
-	if err := MVCCResolveWriteIntent(eng, []byte("k"), txn.ID, TxnAborted, hlc.Timestamp{}); err != nil {
+	if _, err := MVCCResolveWriteIntent(eng, []byte("k"), txn.ID, TxnAborted, hlc.Timestamp{}); err != nil {
 		t.Fatal(err)
 	}
 	wantValue(t, eng, "k", 30, ReadOptions{}, "committed")
 
 	eng = write()
-	if err := MVCCResolveWriteIntent(eng, []byte("k"), txn.ID, TxnCommitted, ts(20, 0)); err != nil {
+	if _, err := MVCCResolveWriteIntent(eng, []byte("k"), txn.ID, TxnCommitted, ts(20, 0)); err != nil {
 		t.Fatal(err)
 	}
 	wantValue(t, eng, "k", 15, ReadOptions{}, "committed")
@@ -57,7 +58,7 @@ func TestTransactionReadsItsOwnPushedWrite(t *testing.T) {
 
 	opts := ReadOptions{Txn: &txn.ID}
 	wantValue(t, eng, "k", 10, opts, "mine")
-	kvs, err := MVCCScan(eng, []byte("a"), []byte("z"), ts(10, 0), opts)
+	kvs, _, err := MVCCScan(eng, []byte("a"), []byte("z"), ts(10, 0), opts)
 	if err != nil || len(kvs) != 1 || string(kvs[0].Value) != "mine" {
 		t.Errorf("scan = %v, %v; want the transaction's own write", kvs, err)
 	}
@@ -102,7 +103,7 @@ func TestUncertaintyLooksBelowTheNewestVersion(t *testing.T) {
 	opts := ReadOptions{MaxTimestamp: ts(15, 0)}
 	_, err := MVCCGet(eng, []byte("k"), ts(10, 0), opts)
 	check(err)
-	_, err = MVCCScan(eng, []byte("a"), []byte("z"), ts(10, 0), opts)
+	_, _, err = MVCCScan(eng, []byte("a"), []byte("z"), ts(10, 0), opts)
 	check(err)
 	wantValue(t, eng, "k", 10, ReadOptions{MaxTimestamp: ts(11, 0)}, "old")
 	wantValue(t, eng, "k", 10, ReadOptions{}, "old")
@@ -128,12 +129,12 @@ func TestScanReportsEveryIntent(t *testing.T) {
 	mustPut(t, eng, "c", 11, "v", &owner)
 	mustPut(t, eng, "d", 99, "v", &owner) // above the read: not in the way
 
-	_, err := MVCCScan(eng, []byte("a"), nil, ts(20, 0), ReadOptions{})
+	_, _, err := MVCCScan(eng, []byte("a"), nil, ts(20, 0), ReadOptions{})
 	var conflict *WriteIntentError
 	if !errors.As(err, &conflict) || len(conflict.Intents) != 2 {
 		t.Fatalf("got %v, want the intents on b and c", err)
 	}
-	if got := conflict.Intents[1]; string(got.Key) != "c" || got.Txn != owner || got.Timestamp != ts(11, 0) {
+	if got := conflict.Intents[1]; string(got.Key) != "c" || !reflect.DeepEqual(got.Txn, owner) || got.Timestamp != ts(11, 0) {
 		t.Errorf("second intent = %+v", got)
 	}
 }
@@ -143,7 +144,7 @@ func TestScanStopsAtMaxKeys(t *testing.T) {
 	for _, k := range []string{"a", "b", "c"} {
 		mustPut(t, eng, k, 5, "v", nil)
 	}
-	kvs, err := MVCCScan(eng, []byte("a"), nil, ts(20, 0), ReadOptions{MaxKeys: 2})
+	kvs, _, err := MVCCScan(eng, []byte("a"), nil, ts(20, 0), ReadOptions{MaxKeys: 2})
 	if err != nil || len(kvs) != 2 || string(kvs[1].Key) != "b" {
 		t.Errorf("got %v, %v; want a and b", kvs, err)
 	}

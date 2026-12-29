@@ -14,22 +14,6 @@ var (
 	ErrCompacted = errors.New("raft: log compacted")
 )
 
-// LogStorage is what a RawNode reads back of the state it has asked to be persisted.
-// Implemented by LSMLogStorage; also by memStorage in tests.
-type LogStorage interface {
-	InitialState() (HardState, error)
-	FirstIndex() (uint64, error)
-	LastIndex() (uint64, error)
-	Term(index uint64) (uint64, error)
-	Entries(lo, hi uint64) ([]Entry, error)
-	// LoadApplied returns the index of the last entry applied to the state machine (0
-	// if there is none).
-	LoadApplied() (uint64, error)
-	// Snapshot returns the most recent persisted snapshot, or the zero
-	// Snapshot if none exists.
-	Snapshot() (Snapshot, error)
-}
-
 // RaftLog manages the Raft log — a combination of stable entries (persisted
 // in LogStorage) and unstable entries (in memory, awaiting persistence).
 //
@@ -37,43 +21,26 @@ type LogStorage interface {
 // MsgSnap. The caller drains it via Ready() and applies it to the state
 // machine; Advance() clears it.
 type RaftLog struct {
-	storage         LogStorage
+	storage         *LogStorage
 	unstable        []Entry // entries not yet persisted; they shadow storage from unstable[0].Index up
 	committed       uint64
 	applied         uint64
-	pendingSnapshot Snapshot
+	pendingSnapshot SnapshotMetadata
 }
 
-func newRaftLog(storage LogStorage) *RaftLog {
-	lastIdx, err := storage.LastIndex()
-	if err != nil {
-		lastIdx = 0
-	}
-	firstIdx, err := storage.FirstIndex()
-	if err != nil {
-		firstIdx = 1
-	}
-	// Floor for committed/applied: a node restarting after a snapshot has
-	// implicitly committed and applied everything up through the snapshot's
-	// anchor index. HardState's Commit may bump us higher.
-	floor := firstIdx - 1
-	committed := floor
-	hs, hsErr := storage.InitialState()
-	if hsErr == nil && hs.Commit > committed && hs.Commit <= lastIdx {
-		committed = hs.Commit
-	}
-	return &RaftLog{
-		storage:   storage,
-		committed: committed,
-		applied:   floor,
-	}
+func newRaftLog(storage *LogStorage) *RaftLog {
+	// Whatever is no longer in the log has been committed and applied.
+	floor := storage.FirstIndex() - 1
+	return &RaftLog{storage: storage, committed: floor, applied: floor}
 }
 
 // firstIndex returns the smallest log index still independently readable.
 // Indices below this are covered by a snapshot.
 func (l *RaftLog) firstIndex() uint64 {
-	idx, _ := l.storage.FirstIndex()
-	return idx
+	if l.hasPendingSnapshot() {
+		return l.pendingSnapshot.Index + 1
+	}
+	return l.storage.FirstIndex()
 }
 
 // hasPendingSnapshot reports whether a snapshot is waiting to be applied.
@@ -88,18 +55,18 @@ func (l *RaftLog) hasPendingSnapshot() bool {
 // it, or our log matches the leader's at its index and so already contains
 // everything it covers. Otherwise our log diverges from the leader's, the
 // snapshot becomes pendingSnapshot, and the entire local log is discarded.
-func (l *RaftLog) restore(snap Snapshot) bool {
-	if snap.Metadata.Index <= l.committed {
+func (l *RaftLog) restore(snap SnapshotMetadata) bool {
+	if snap.Index <= l.committed {
 		return false
 	}
-	if t, err := l.term(snap.Metadata.Index); err == nil && t == snap.Metadata.Term {
-		l.commitTo(snap.Metadata.Index)
+	if t, err := l.term(snap.Index); err == nil && t == snap.Term {
+		l.commitTo(snap.Index)
 		return false
 	}
 	l.pendingSnapshot = snap
-	l.committed = snap.Metadata.Index
-	if l.applied < snap.Metadata.Index {
-		l.applied = snap.Metadata.Index
+	l.committed = snap.Index
+	if l.applied < snap.Index {
+		l.applied = snap.Index
 	}
 	l.unstable = nil
 	return true
@@ -112,10 +79,9 @@ func (l *RaftLog) lastIndex() uint64 {
 		return l.unstable[n-1].Index
 	}
 	if l.hasPendingSnapshot() {
-		return l.pendingSnapshot.Metadata.Index
+		return l.pendingSnapshot.Index
 	}
-	idx, _ := l.storage.LastIndex()
-	return idx
+	return l.storage.LastIndex()
 }
 
 // lastTerm returns the term of the last entry.
@@ -141,7 +107,7 @@ func (l *RaftLog) term(index uint64) (uint64, error) {
 	}
 	// A pending snapshot replaces everything in storage.
 	if l.hasPendingSnapshot() {
-		switch snap := l.pendingSnapshot.Metadata; {
+		switch snap := l.pendingSnapshot; {
 		case index == snap.Index:
 			return snap.Term, nil
 		case index < snap.Index:
@@ -198,46 +164,30 @@ func (l *RaftLog) append(entries ...Entry) uint64 {
 	return l.lastIndex()
 }
 
-// entries returns entries in [lo, hi) — lo inclusive, hi exclusive.
-func (l *RaftLog) entries(lo, hi uint64) []Entry {
-	if lo >= hi {
-		return nil
-	}
-	var result []Entry
-	// From stable storage, up to where unstable entries take over.
-	stableMax, _ := l.storage.LastIndex()
+// entries returns entries in [lo, hi), and stops after maxBytes unless that is 0.
+func (l *RaftLog) entries(lo, hi uint64, maxBytes int) ([]Entry, error) {
+	var out []Entry
+	stable := hi // where the unstable entries take over
 	if len(l.unstable) > 0 {
-		stableMax = min(stableMax, l.unstable[0].Index-1)
+		stable = min(hi, l.unstable[0].Index)
 	}
-	if lo <= stableMax {
-		hiStable := hi
-		if hiStable > stableMax+1 {
-			hiStable = stableMax + 1
+	if lo < stable {
+		var err error
+		if out, err = l.storage.Entries(lo, stable, maxBytes); err != nil {
+			return nil, err
 		}
-		se, err := l.storage.Entries(lo, hiStable)
-		if err != nil {
-			return nil
-		}
-		result = append(result, se...)
-		lo = stableMax + 1
+		lo += uint64(len(out))
 	}
-	// From unstable entries
-	if lo < hi && len(l.unstable) > 0 {
-		first := l.unstable[0].Index
-		last := l.unstable[len(l.unstable)-1].Index
-		if lo <= last && hi > first {
-			startOff := int(lo - first)
-			if startOff < 0 {
-				startOff = 0
-			}
-			endOff := int(hi - first)
-			if endOff > len(l.unstable) {
-				endOff = len(l.unstable)
-			}
-			result = append(result, l.unstable[startOff:endOff]...)
-		}
+	size := 0
+	for _, e := range out {
+		size += e.size()
 	}
-	return result
+	for ; lo >= stable && lo < hi && (size < maxBytes || maxBytes == 0); lo++ {
+		e := l.unstable[lo-l.unstable[0].Index]
+		out = append(out, e)
+		size += e.size()
+	}
+	return out, nil
 }
 
 // commitTo advances the committed index.
@@ -257,13 +207,12 @@ func (l *RaftLog) appliedTo(index uint64) {
 	}
 }
 
+// hasNextEntries reports whether committed entries are waiting to be applied.
+func (l *RaftLog) hasNextEntries() bool { return l.committed > l.applied }
+
 // nextEntries returns committed entries that have not yet been applied.
-func (l *RaftLog) nextEntries() []Entry {
-	off := l.applied + 1
-	if l.committed >= off {
-		return l.entries(off, l.committed+1)
-	}
-	return nil
+func (l *RaftLog) nextEntries() ([]Entry, error) {
+	return l.entries(l.applied+1, l.committed+1, 0)
 }
 
 // unstableEntries returns entries not yet persisted.
@@ -298,17 +247,4 @@ func (l *RaftLog) isUpToDate(lastIndex, lastTerm uint64) bool {
 		return lastTerm > myTerm
 	}
 	return lastIndex >= myIndex
-}
-
-// maybeCommit advances committed to maxIndex if log[maxIndex].term == term.
-// Returns true if committed index advanced.
-func (l *RaftLog) maybeCommit(maxIndex, term uint64) bool {
-	if maxIndex > l.committed {
-		t, err := l.term(maxIndex)
-		if err == nil && t == term {
-			l.commitTo(maxIndex)
-			return true
-		}
-	}
-	return false
 }

@@ -18,13 +18,6 @@ const (
 	electionTimeoutMin = 10
 	electionTimeoutMax = 20
 	heartbeatTimeout   = 3
-	// snapshotCatchupGap is how far a follower may fall behind the log before
-	// the leader prefers shipping a snapshot over streaming entries. A large
-	// gap means a snapshot both catches the follower up in one step and, more
-	// importantly, unblocks log truncation: CompactableIndex refuses to discard
-	// entries a lagging follower still needs, so the log cannot shrink until
-	// that follower is advanced. See sendAppend.
-	snapshotCatchupGap = 8
 )
 
 // none is used for "no vote / no leader".
@@ -46,12 +39,8 @@ type RawNode struct {
 	leadID uint64
 	peers  []uint64
 
-	// Per-leader state (valid only when state == StateLeader).
-	nextIndex  map[uint64]uint64 // peer → next log index to send
-	matchIndex map[uint64]uint64 // peer → highest log index known replicated
-	// recentActive tracks which peers we have heard from since the last
-	// CheckQuorum sweep. Valid only when state == StateLeader; nil otherwise.
-	recentActive map[uint64]bool
+	progress     map[uint64]*progress // of the other members; nil unless we lead
+	needSnapshot []uint64             // drained by Ready()
 
 	// preVote runs an extra pre-election round (probe at term+1 without
 	// adopting it) before campaigning for real, so a partitioned node that
@@ -69,21 +58,28 @@ type RawNode struct {
 	heartbeatElapsed int
 	electionTimeout  int // randomized [min, max)
 
-	// ReadIndex bookkeeping (leader only, except readSeq). readAcked records the
-	// newest ReadSeq each peer has echoed: acknowledging one heartbeat vouches
-	// for our leadership at every read requested before it.
+	// ReadIndex bookkeeping (leader only, except readSeq).
 	readSeq      uint64
-	readAcked    map[uint64]uint64
 	pendingReads []ReadState
 	readStates   []ReadState // confirmed; drained by Ready()
 
 	msgs     []Message  // outbound; drained by Ready()
 	prevSoft *SoftState // detect state changes for SoftState in Ready
 	prevHard HardState  // detect changes for HardState in Ready
+
+	err error // the storage has failed
 }
 
 // NewRawNode constructs a RawNode. peers must include the node's own id.
-func NewRawNode(id uint64, peers []uint64, storage LogStorage) *RawNode {
+func NewRawNode(id uint64, peers []uint64, storage *LogStorage) (*RawNode, error) {
+	hs, err := storage.InitialState()
+	if err != nil {
+		return nil, err
+	}
+	applied, err := storage.LoadApplied()
+	if err != nil {
+		return nil, err
+	}
 	rn := &RawNode{
 		id:              id,
 		state:           StateFollower,
@@ -93,24 +89,22 @@ func NewRawNode(id uint64, peers []uint64, storage LogStorage) *RawNode {
 		log:             newRaftLog(storage),
 		electionTimeout: electionTimeoutMin + rand.Intn(electionTimeoutMax-electionTimeoutMin),
 	}
-	hs, _ := storage.InitialState()
-	if !IsEmptyHardState(hs) {
-		rn.term = hs.Term
-		rn.votedFor = hs.VotedFor
-		rn.log.commitTo(hs.Commit)
-		// Use the durably saved applied index, not committed. If a crash happened
-		// between persisting the commit and applying entries to the state machine,
-		// applied < committed and nextEntries() will surface the missing entries
-		// for re-application on this startup.
-		persisted, _ := storage.LoadApplied()
-		if persisted > hs.Commit {
-			persisted = hs.Commit // defensive: applied can never exceed committed
-		}
-		rn.log.appliedTo(persisted)
-	}
+	rn.term = hs.Term
+	rn.votedFor = hs.VotedFor
+	// An entry may be applied without the commit index being on disk. The entries in
+	// between were committed but not applied before a crash; nextEntries has them.
+	rn.log.commitTo(max(hs.Commit, applied))
+	rn.log.appliedTo(applied)
 	rn.prevHard = rn.hardState()
 	rn.prevSoft = rn.softState()
-	return rn
+	return rn, nil
+}
+
+// fail records that the storage has failed. Ready will return the error.
+func (rn *RawNode) fail(err error) {
+	if rn.err == nil {
+		rn.err = err
+	}
 }
 
 func (rn *RawNode) hardState() HardState {
@@ -167,106 +161,24 @@ func (rn *RawNode) bcastPreVote() {
 
 // bcastHeartbeat sends a heartbeat MsgHeartbeat to all peers.
 //
-// The commit index is clamped per-peer to min(matchIndex[peer], committed).
-// Telling a follower to commit past what we know it has *matching* is a safety
-// violation: a follower holding uncommitted entries from an older term at
-// higher indices would commit its own divergent entries — the receiver only
-// clamps against its own lastIndex and performs no log-match check. This
-// mirrors etcd/raft, which sends min(pr.Match, r.raftLog.committed).
+// The commit index is limited to what the peer is known to have in common with us. The
+// receiver does not compare its log, so if it holds other entries from an older term, it
+// would commit those.
 func (rn *RawNode) bcastHeartbeat() {
-	for _, id := range rn.peers {
-		if id == rn.id {
-			continue
-		}
-		commit := rn.log.committed
-		if m := rn.matchIndex[id]; m < commit {
-			commit = m
-		}
+	for id, pr := range rn.progress {
 		rn.send(Message{
 			Type:    MsgHeartbeat,
 			To:      id,
 			Term:    rn.term,
-			Commit:  commit,
+			Commit:  min(pr.match, rn.log.committed),
 			ReadSeq: rn.readSeq,
 		})
 	}
 }
 
-// bcastAppend sends MsgApp to all peers (log replication).
-func (rn *RawNode) bcastAppend() {
-	for _, id := range rn.peers {
-		if id == rn.id {
-			continue
-		}
-		rn.sendAppend(id)
-	}
-}
-
-// sendAppend sends a MsgApp to one peer with entries from nextIndex[peer], or a
-// MsgSnap when log replication cannot (or should not) serve the follower:
-//
-//   - Compacted: the entries it needs were truncated (next < firstIndex). We
-//     have no choice but to ship a snapshot.
-//   - Far behind: it lags the log by more than snapshotCatchupGap. The entries
-//     may still exist, but a snapshot catches it up in one step and unblocks
-//     truncation — CompactableIndex will not discard entries this follower
-//     still needs, so shipping it a snapshot is what lets the log shrink.
-//
-// Reading the persisted snapshot is deferred behind these two cheap gaps so a
-// caught-up follower never pays for a snapshot load on the hot append path.
-func (rn *RawNode) sendAppend(to uint64) {
-	next := rn.nextIndex[to]
-	firstIdx := rn.log.firstIndex()
-	lastIdx := rn.log.lastIndex()
-
-	compacted := next < firstIdx
-	farBehind := lastIdx > rn.matchIndex[to]+snapshotCatchupGap
-	if compacted || farBehind {
-		snap, err := rn.log.storage.Snapshot()
-		haveSnap := err == nil && !snap.IsEmpty()
-		// Ship the snapshot when it actually advances this follower. When the
-		// log was compacted we must; when merely far behind we do so only if a
-		// snapshot exists that is ahead of the follower's match.
-		if haveSnap && (compacted || snap.Metadata.Index > rn.matchIndex[to]) {
-			rn.send(Message{
-				Type:     MsgSnap,
-				To:       to,
-				Term:     rn.term,
-				Snapshot: snap,
-			})
-			// Optimistically advance nextIndex past the snapshot. If the follower
-			// reports its actual last index via MsgAppResp, that wins.
-			rn.nextIndex[to] = snap.Metadata.Index + 1
-			return
-		}
-		if compacted {
-			// The entries this follower needs were compacted away and we have
-			// no usable snapshot. CompactableIndex never truncates past a
-			// follower's match without a covering snapshot, so this is
-			// unreachable in normal operation; do nothing (the follower is
-			// retried next round) rather than send a MsgApp we cannot satisfy.
-			return
-		}
-		// Far behind but no snapshot yet: the log still holds the entries, so
-		// fall through and stream them via MsgApp.
-	}
-
-	prevIndex := next - 1
-	prevTerm, err := rn.log.term(prevIndex)
-	if err != nil {
-		prevTerm = 0
-	}
-	entries := rn.log.entries(next, rn.log.lastIndex()+1)
-	rn.send(Message{
-		Type:    MsgApp,
-		To:      to,
-		Term:    rn.term,
-		Index:   prevIndex,
-		LogTerm: prevTerm,
-		Entries: entries,
-		Commit:  rn.log.committed,
-	})
-}
+// Beat sends a heartbeat now, if this node leads. It tells the others what has been
+// committed.
+func (rn *RawNode) Beat() { rn.Step(Message{Type: MsgBeat, From: rn.id, To: rn.id}) }
 
 // becomeFollower transitions to Follower state. The vote is cleared only when
 // the term changes: a node votes once per term, and that has to hold after it
@@ -279,10 +191,8 @@ func (rn *RawNode) becomeFollower(term, lead uint64) {
 	rn.term = term
 	rn.leadID = lead
 	rn.votes = nil
-	rn.nextIndex = nil
-	rn.matchIndex = nil
-	rn.recentActive = nil
-	rn.readAcked = nil
+	rn.progress = nil
+	rn.needSnapshot = nil
 	rn.pendingReads = nil
 	rn.readStates = nil
 	rn.electionElapsed = 0
@@ -313,32 +223,27 @@ func (rn *RawNode) becomeCandidate() {
 	rn.electionTimeout = electionTimeoutMin + rand.Intn(electionTimeoutMax-electionTimeoutMin)
 }
 
-// becomeLeader transitions to Leader, initializes per-peer tracking, and
+// becomeLeader transitions to Leader, starts to track the other members, and
 // appends a no-op entry to force commit of prior-term entries.
 func (rn *RawNode) becomeLeader() {
 	rn.state = StateLeader
 	rn.leadID = rn.id
 	rn.heartbeatElapsed = 0
 	rn.electionElapsed = 0
-	// Start the CheckQuorum window: we count ourselves active, and learn about
-	// peers as their MsgAppResp / MsgHeartbeatResp arrive.
-	rn.recentActive = map[uint64]bool{rn.id: true}
-	rn.readAcked = make(map[uint64]uint64, len(rn.peers))
-
-	lastIdx := rn.log.lastIndex()
-	rn.nextIndex = make(map[uint64]uint64, len(rn.peers))
-	rn.matchIndex = make(map[uint64]uint64, len(rn.peers))
-	for _, id := range rn.peers {
-		rn.nextIndex[id] = lastIdx + 1
-		rn.matchIndex[id] = 0
-	}
-	rn.matchIndex[rn.id] = lastIdx
+	rn.startProgress()
 
 	// Append no-op entry to commit previous-term entries.
-	rn.log.append(Entry{Term: rn.term, Index: lastIdx + 1})
-	rn.matchIndex[rn.id] = lastIdx + 1
+	rn.log.append(Entry{Term: rn.term, Index: rn.log.lastIndex() + 1})
 	rn.maybeAdvanceCommit()
 	rn.bcastAppend()
+}
+
+// Campaign starts an election without waiting for the election timeout.
+func (rn *RawNode) Campaign() { rn.hup() }
+
+// CampaignSoon starts an election after so many ticks, unless there is a leader by then.
+func (rn *RawNode) CampaignSoon(ticks int) {
+	rn.electionElapsed = rn.electionTimeout - ticks
 }
 
 // hup starts a fresh campaign in response to an election timeout. With preVote
@@ -412,25 +317,6 @@ func voteRespType(t MessageType) MessageType {
 	return MsgVoteResp
 }
 
-// maybeStepDownOnQuorumLoss implements the leader side of CheckQuorum: once per
-// election timeout, if we have not heard from a quorum of peers we assume we
-// may be partitioned from the majority and step down. Stepping down is what
-// lets the lease held by connected followers (see Step's term handling) expire,
-// so a node on the majority side can win an election. The activity set is then
-// reset so the next window measures fresh contact.
-func (rn *RawNode) maybeStepDownOnQuorumLoss() {
-	active := 0
-	for _, id := range rn.peers {
-		if id == rn.id || rn.recentActive[id] {
-			active++
-		}
-	}
-	rn.recentActive = map[uint64]bool{rn.id: true}
-	if active < rn.quorum() {
-		rn.becomeFollower(rn.term, none)
-	}
-}
-
 // Tick advances the logical clock by one tick.
 func (rn *RawNode) Tick() {
 	switch rn.state {
@@ -445,11 +331,10 @@ func (rn *RawNode) Tick() {
 			rn.electionElapsed++
 			if rn.electionElapsed >= rn.electionTimeout {
 				rn.electionElapsed = 0
-				rn.maybeStepDownOnQuorumLoss()
+				rn.checkQuorumActive()
 			}
 		}
-		// maybeStepDownOnQuorumLoss may have demoted us to follower; only beat
-		// while we are still the leader.
+		// That may have demoted us to follower.
 		if rn.state != StateLeader {
 			return
 		}
@@ -565,7 +450,6 @@ func (rn *RawNode) Step(m Message) error {
 			entries[i] = Entry{Term: rn.term, Index: lastIdx + uint64(i) + 1, Data: e.Data}
 		}
 		rn.log.append(entries...)
-		rn.matchIndex[rn.id] = rn.log.lastIndex()
 		rn.bcastAppend()
 		rn.maybeAdvanceCommit()
 
@@ -594,26 +478,8 @@ func (rn *RawNode) Step(m Message) error {
 		rn.send(Message{Type: MsgAppResp, To: m.From, Term: rn.term, Index: matched})
 
 	case MsgAppResp:
-		if rn.state != StateLeader {
-			return nil
-		}
-		rn.recentActive[m.From] = true
-		if m.Reject {
-			if m.Index <= rn.matchIndex[m.From] {
-				return nil // a late rejection the follower has since moved past
-			}
-			// m.Index is the prevLogIndex that did not match, so the next probe
-			// must start at or below it. The hint skips straight to the end of a
-			// follower log that is simply short.
-			next := min(m.Index, m.RejectHint+1)
-			rn.nextIndex[m.From] = max(next, rn.matchIndex[m.From]+1)
-			rn.sendAppend(m.From)
-		} else {
-			if m.Index > rn.matchIndex[m.From] {
-				rn.matchIndex[m.From] = m.Index
-				rn.nextIndex[m.From] = m.Index + 1
-			}
-			rn.maybeAdvanceCommit()
+		if pr := rn.progress[m.From]; pr != nil {
+			rn.handleAppResp(pr, m)
 		}
 
 	case MsgHeartbeat:
@@ -621,20 +487,20 @@ func (rn *RawNode) Step(m Message) error {
 			// Like MsgApp, this proves a leader exists for the term, so a
 			// (pre-)candidate gives up its campaign.
 			rn.becomeFollower(m.Term, m.From)
-			// Safe without a log check: the leader clamps Commit to matchIndex.
+			// Safe without a log check; see bcastHeartbeat.
 			rn.log.commitTo(min(m.Commit, rn.log.lastIndex()))
 		}
 		rn.send(Message{Type: MsgHeartbeatResp, To: m.From, Term: rn.term, ReadSeq: m.ReadSeq})
 
 	case MsgHeartbeatResp:
-		if rn.state == StateLeader {
-			rn.recentActive[m.From] = true
-			if m.ReadSeq > rn.readAcked[m.From] {
-				rn.readAcked[m.From] = m.ReadSeq
+		if pr := rn.progress[m.From]; pr != nil {
+			pr.active = true
+			pr.paused = false
+			if m.ReadSeq > pr.readAcked {
+				pr.readAcked = m.ReadSeq
 				rn.confirmReads()
 			}
-			// Send append if follower is behind.
-			if rn.matchIndex[m.From] < rn.log.lastIndex() {
+			if pr.match < rn.log.lastIndex() {
 				rn.sendAppend(m.From)
 			}
 		}
@@ -708,23 +574,6 @@ func (rn *RawNode) ReadIndex() (uint64, error) {
 	return rn.readSeq, nil
 }
 
-// confirmReads releases, in order, every pending read a quorum has vouched for.
-func (rn *RawNode) confirmReads() {
-	for len(rn.pendingReads) > 0 {
-		acks := 1 // ourselves
-		for _, id := range rn.peers {
-			if id != rn.id && rn.readAcked[id] >= rn.pendingReads[0].Seq {
-				acks++
-			}
-		}
-		if acks < rn.quorum() {
-			return
-		}
-		rn.readStates = append(rn.readStates, rn.pendingReads[0])
-		rn.pendingReads = rn.pendingReads[1:]
-	}
-}
-
 // Lead returns the current known leader ID (0 = unknown).
 func (rn *RawNode) Lead() uint64 { return rn.leadID }
 
@@ -732,44 +581,8 @@ func (rn *RawNode) Lead() uint64 { return rn.leadID }
 func (rn *RawNode) Term() uint64 { return rn.term }
 
 // Applied returns the highest log index that has been applied to the state
-// machine. Used by snapshot creation to know what to capture.
+// machine.
 func (rn *RawNode) Applied() uint64 { return rn.log.applied }
-
-// LogTerm returns the term of the entry at index. Used by snapshot creation
-// to anchor a snapshot at (appliedIndex, term-of-that-entry).
-func (rn *RawNode) LogTerm(index uint64) (uint64, error) { return rn.log.term(index) }
-
-// CompactableIndex returns the highest log index it is currently safe to
-// truncate up to, given a snapshot exists at snapIndex.
-//
-// This is the truncation constraint. A follower (or a non-leader in general)
-// may compact up to snapIndex: it has applied everything through it and does
-// not serve entries to anyone. A leader must be more careful — if it truncates
-// past a peer's matchIndex before that peer has been caught up, and the peer's
-// snapshot transfer then fails, the peer is left with neither the log entries
-// nor a snapshot to recover from. So the leader never truncates past the
-// minimum peer matchIndex. Shipping a lagging peer a snapshot (see sendAppend)
-// advances its matchIndex, which is what lets truncation proceed.
-//
-// The cost, stated plainly: a peer that is permanently down pins the log at its
-// last matchIndex forever. With M4's fixed membership that is acceptable; the
-// production answer (truncate on a quorum and track in-flight snapshots per
-// peer) belongs with M5's membership/liveness work.
-func (rn *RawNode) CompactableIndex(snapIndex uint64) uint64 {
-	if rn.state != StateLeader {
-		return snapIndex
-	}
-	safe := snapIndex
-	for _, id := range rn.peers {
-		if id == rn.id {
-			continue
-		}
-		if m := rn.matchIndex[id]; m < safe {
-			safe = m
-		}
-	}
-	return safe
-}
 
 // HasReady returns true if there is pending work to process.
 func (rn *RawNode) HasReady() bool {
@@ -783,10 +596,10 @@ func (rn *RawNode) HasReady() bool {
 	if len(rn.log.unstableEntries()) > 0 {
 		return true
 	}
-	if len(rn.log.nextEntries()) > 0 {
+	if rn.log.hasNextEntries() || rn.err != nil {
 		return true
 	}
-	if len(rn.msgs) > 0 || len(rn.readStates) > 0 {
+	if len(rn.msgs) > 0 || len(rn.readStates) > 0 || len(rn.needSnapshot) > 0 {
 		return true
 	}
 	ss := rn.softState()
@@ -796,8 +609,9 @@ func (rn *RawNode) HasReady() bool {
 	return false
 }
 
-// Ready collects all pending work. Must call Advance(rd) after processing.
-func (rn *RawNode) Ready() Ready {
+// Ready collects all pending work. Must call Advance(rd) after processing. An error
+// comes from the storage; the node must not be used any further.
+func (rn *RawNode) Ready() (Ready, error) {
 	rd := Ready{}
 
 	ss := rn.softState()
@@ -817,10 +631,16 @@ func (rn *RawNode) Ready() Ready {
 	// The commit index need not survive a crash. The next leader works it out again.
 	rd.MustSync = len(rd.Entries) > 0 || hs.Term != rn.prevHard.Term || hs.VotedFor != rn.prevHard.VotedFor
 	rd.Messages = rn.msgs
-	rd.CommittedEntries = rn.log.nextEntries()
+	if rn.log.hasNextEntries() {
+		var err error
+		if rd.CommittedEntries, err = rn.log.nextEntries(); err != nil {
+			rn.fail(err)
+		}
+	}
 	rd.ReadStates = rn.readStates
+	rd.NeedSnapshot = rn.needSnapshot
 
-	return rd
+	return rd, rn.err
 }
 
 // Advance signals that the caller has processed the Ready.
@@ -832,10 +652,7 @@ func (rn *RawNode) Advance(rd Ready) {
 		rn.prevHard = rd.HardState
 	}
 	if !rd.Snapshot.IsEmpty() {
-		// Caller has applied the snapshot to the state machine and persisted
-		// it via SaveSnapshot. Clear it so subsequent Ready calls don't
-		// re-emit the same snapshot.
-		rn.log.pendingSnapshot = Snapshot{}
+		rn.log.pendingSnapshot = SnapshotMetadata{}
 	}
 	if len(rd.Entries) > 0 {
 		last := rd.Entries[len(rd.Entries)-1]
@@ -847,31 +664,5 @@ func (rn *RawNode) Advance(rd Ready) {
 	}
 	rn.msgs = nil
 	rn.readStates = nil
-}
-
-// maybeAdvanceCommit tries to advance the commit index based on matchIndex quorum.
-// Only valid when state == StateLeader.
-func (rn *RawNode) maybeAdvanceCommit() {
-	// Find the highest index replicated on a quorum.
-	last := rn.log.lastIndex()
-	for n := last; n > rn.log.committed; n-- {
-		t, err := rn.log.term(n)
-		if err != nil {
-			break
-		}
-		if t != rn.term {
-			// Only commit entries from the current term (Raft §5.4.2).
-			break
-		}
-		count := 0
-		for _, idx := range rn.matchIndex {
-			if idx >= n {
-				count++
-			}
-		}
-		if count >= rn.quorum() {
-			rn.log.commitTo(n)
-			break
-		}
-	}
+	rn.needSnapshot = nil
 }

@@ -51,7 +51,7 @@ func pickFollower(t *testing.T, nt *testNetwork, leader uint64) uint64 {
 // and with the CheckQuorum lease the connected majority refuses its probes, so
 // the sitting leader keeps both its term and its leadership.
 func TestPreVoteDoesNotDisruptLeader(t *testing.T) {
-	nt := newTestNetwork(1, 2, 3)
+	nt := newTestNetwork(t, 1, 2, 3)
 	leader := stabilizeLeader(t, nt)
 	origTerm := nt.nodes[leader].term
 	follower := pickFollower(t, nt, leader)
@@ -92,7 +92,7 @@ func TestPreVoteDoesNotDisruptLeader(t *testing.T) {
 // This proves the scenario genuinely exercises the disruption the positive test
 // claims to prevent.
 func TestWithoutPreVoteReturningFollowerDisruptsLeader(t *testing.T) {
-	nt := newTestNetwork(1, 2, 3)
+	nt := newTestNetwork(t, 1, 2, 3)
 	for _, n := range nt.nodes {
 		n.preVote = false
 		n.checkQuorum = false
@@ -130,7 +130,7 @@ func TestWithoutPreVoteReturningFollowerDisruptsLeader(t *testing.T) {
 // leader that can no longer reach a quorum steps down on its own, rather than
 // clinging to leadership and lease-blocking the majority forever.
 func TestCheckQuorumLeaderStepsDownWhenIsolated(t *testing.T) {
-	nt := newTestNetwork(1, 2, 3)
+	nt := newTestNetwork(t, 1, 2, 3)
 	leader := stabilizeLeader(t, nt)
 
 	nt.partition(leader)
@@ -147,7 +147,7 @@ func TestCheckQuorumLeaderStepsDownWhenIsolated(t *testing.T) {
 // step-down in the positive test is attributable to CheckQuorum and not to some
 // other path.
 func TestWithoutCheckQuorumIsolatedLeaderStaysLeader(t *testing.T) {
-	nt := newTestNetwork(1, 2, 3)
+	nt := newTestNetwork(t, 1, 2, 3)
 	for _, n := range nt.nodes {
 		n.checkQuorum = false
 	}
@@ -168,7 +168,7 @@ func TestWithoutCheckQuorumIsolatedLeaderStaysLeader(t *testing.T) {
 // must still elect a new leader. The lease each survivor holds on the old
 // leader must EXPIRE, not deadlock elections.
 func TestElectionSucceedsAfterLeaderIsolated(t *testing.T) {
-	nt := newTestNetwork(1, 2, 3)
+	nt := newTestNetwork(t, 1, 2, 3)
 	leader := stabilizeLeader(t, nt)
 
 	nt.partition(leader)
@@ -191,7 +191,7 @@ func TestElectionSucceedsAfterLeaderIsolated(t *testing.T) {
 // a node that just heard from its leader ignores a higher-term vote entirely —
 // no term change, no step down, no response.
 func TestLeaseHolderIgnoresHigherTermVote(t *testing.T) {
-	n := NewRawNode(1, []uint64{1, 2, 3}, newMemStorage())
+	n := newTestNode(t, 1, []uint64{1, 2, 3}, 0)
 	n.Step(Message{Type: MsgHeartbeat, From: 2, To: 1, Term: 5, Commit: 0})
 	if n.leadID != 2 || n.term != 5 {
 		t.Fatalf("precondition: expected to follow leader 2 at term 5, got leadID=%d term=%d", n.leadID, n.term)
@@ -214,7 +214,7 @@ func TestLeaseHolderIgnoresHigherTermVote(t *testing.T) {
 // TestWithoutCheckQuorumHigherTermVoteStepsUsDown is the counterfactual: with
 // CheckQuorum off, the same higher-term vote forces us to adopt the new term.
 func TestWithoutCheckQuorumHigherTermVoteStepsUsDown(t *testing.T) {
-	n := NewRawNode(1, []uint64{1, 2, 3}, newMemStorage())
+	n := newTestNode(t, 1, []uint64{1, 2, 3}, 0)
 	n.checkQuorum = false
 	n.Step(Message{Type: MsgHeartbeat, From: 2, To: 1, Term: 5, Commit: 0})
 
@@ -230,7 +230,7 @@ func TestWithoutCheckQuorumHigherTermVoteStepsUsDown(t *testing.T) {
 // probe at a higher term does not adopt that term or step down: a probe carries
 // a term the prober has not itself committed to.
 func TestPreVoteProbeDoesNotBumpTerm(t *testing.T) {
-	n := NewRawNode(1, []uint64{1, 2, 3}, newMemStorage())
+	n := newTestNode(t, 1, []uint64{1, 2, 3}, 0)
 	n.becomeCandidate() // term -> 1
 	n.becomeLeader()
 	leadTerm := n.term
@@ -258,10 +258,32 @@ func TestOnlyALeadersMessagesNameTheLeader(t *testing.T) {
 		{MsgPreVoteResp, none}, {MsgVoteResp, none}, {MsgAppResp, none}, {MsgVote, none},
 		{MsgApp, 2}, {MsgHeartbeat, 2},
 	} {
-		n := NewRawNode(1, []uint64{1, 2, 3}, newMemStorage())
+		n := newTestNode(t, 1, []uint64{1, 2, 3}, 0)
 		n.Step(Message{Type: tc.msg, From: 2, To: 1, Term: 5, Reject: true})
 		if n.Term() != 5 || n.Lead() != tc.lead {
 			t.Errorf("after message type %d at term 5: term %d, leader %d, want leader %d", tc.msg, n.Term(), n.Lead(), tc.lead)
 		}
+	}
+}
+
+// TestVoteGrantDoesNotSetLeader pins that granting a vote does not record the
+// candidate as leader.
+//
+// The original code did `rn.leadID = m.From` when granting a vote, described as
+// "optimistic". leadID is surfaced by Replica.Lead(), which gates Propose and
+// produces the client-facing "leader is node N" message — so a follower that
+// voted for a candidate which then *lost* would direct clients to a node that
+// is not the leader, until the next MsgApp corrected it.
+func TestVoteGrantDoesNotSetLeader(t *testing.T) {
+	n := newTestNode(t, 1, []uint64{1, 2, 3}, 0)
+
+	// Node 2 campaigns at a higher term with an up-to-date (empty) log.
+	n.Step(Message{Type: MsgVote, From: 2, To: 1, Term: 2, Index: 0, LogTerm: 0})
+
+	if n.votedFor != 2 {
+		t.Fatalf("precondition: expected the vote to be granted to node 2, votedFor=%d", n.votedFor)
+	}
+	if n.leadID != none {
+		t.Fatalf("granting a vote must not set leadID (candidate may lose); got leadID=%d", n.leadID)
 	}
 }

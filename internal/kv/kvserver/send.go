@@ -30,6 +30,7 @@ type leadership struct {
 	ctx     context.Context // canceled when the term ends, with ErrNotLeader as cause
 	end     context.CancelCauseFunc
 	term    uint64
+	since   hlc.Timestamp // when it began, which is after all that earlier leaders have done
 	ready   chan struct{} // closed when all that earlier leaders committed is applied
 	latches concurrency.Latches
 	locks   concurrency.LockTable
@@ -37,7 +38,7 @@ type leadership struct {
 }
 
 func newLeadership(ctx context.Context, term uint64, since hlc.Timestamp) *leadership {
-	l := &leadership{term: term, ready: make(chan struct{}), reads: tscache.New(since, maxReadSteps)}
+	l := &leadership{term: term, since: since, ready: make(chan struct{}), reads: tscache.New(since, maxReadSteps)}
 	l.ctx, l.end = context.WithCancelCause(ctx)
 	return l
 }
@@ -52,8 +53,24 @@ func (l *leadership) becomeReady() {
 	}
 }
 
+// lead waits until this replica can act as the leader, or finds that it is not.
+func (r *Replica) lead(ctx context.Context) (*leadership, error) {
+	l := r.leading.Load()
+	if l == nil {
+		return nil, ErrNotLeader
+	}
+	select {
+	case <-l.ready:
+		return l, nil
+	case <-l.ctx.Done():
+		return nil, context.Cause(l.ctx)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // Send executes a batch and returns its response. It is the only way to read or
-// change the replicated state.
+// change what the range holds.
 //
 // A failure that concerns the batch itself is reported in the response. An error
 // means the batch was not served: ErrNotLeader guarantees that it had no effect;
@@ -63,21 +80,16 @@ func (l *leadership) becomeReady() {
 // reads and committed values they conflict with, and gets other transactions out
 // of the way, by waiting for them or by pushing them.
 func (r *Replica) Send(ctx context.Context, req *pb.BatchRequest) (*pb.BatchResponse, error) {
-	l := r.leading.Load()
-	if l == nil {
-		return nil, ErrNotLeader
-	}
-	select {
-	case <-l.ready:
-	case <-l.ctx.Done():
-		return nil, context.Cause(l.ctx)
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	l, err := r.lead(ctx)
+	if err != nil {
+		return nil, err
 	}
 	b := newBatch(req)
-	r.clock.Update(b.readTimestamp())
-	r.clock.Update(b.writeTimestamp())
-	b.fixReadTimestamp(r.id, r.clock)
+	clock := r.store.Clock
+	for _, ts := range b.timestamps() {
+		clock.Update(ts)
+	}
+	observed := b.fixReadTimestamp(r.store.NodeID, l.since, clock)
 
 	for {
 		out := r.attempt(ctx, l, b)
@@ -93,9 +105,8 @@ func (r *Replica) Send(ctx context.Context, req *pb.BatchRequest) (*pb.BatchResp
 			}
 		default:
 			out.resp.WriteTimestamp = pb.FromHLC(b.writeTimestamp())
-			out.resp.NodeId = int32(r.id)
-			out.resp.Observed = b.observed(r.id)
-			out.resp.Now = pb.FromHLC(r.clock.Now())
+			out.resp.Observed = observed
+			out.resp.Now = pb.FromHLC(clock.Now())
 			return out.resp, nil
 		}
 	}
@@ -117,7 +128,7 @@ type outcome struct {
 func (r *Replica) attempt(ctx context.Context, l *leadership, b *batch) outcome {
 	waitCtx, cancel := mergeCancel(ctx, l.ctx)
 	defer cancel()
-	guard, err := l.latches.Acquire(waitCtx, b.accesses())
+	guard, err := l.latches.Acquire(waitCtx, b.accesses(r.rangeID))
 	if err != nil {
 		return outcome{err: err}
 	}
@@ -131,7 +142,7 @@ func (r *Replica) attempt(ctx context.Context, l *leadership, b *batch) outcome 
 			out.released = l.locks.Wait(conflict.Intents[0].Key)
 		}
 		if resp.Error == nil {
-			b.finish(l)
+			b.finish(l, resp)
 		}
 		return out
 	}
@@ -139,9 +150,13 @@ func (r *Replica) attempt(ctx context.Context, l *leadership, b *batch) outcome 
 	// Try the command out. Only if it changes anything does it have to be replicated,
 	// and then the outcome that counts is the one reached when it is applied.
 	b.raiseAboveReads(l.reads)
-	cmd := b.command(r.clock)
-	changes := lsm.NewWriteBuffer(r.engine)
-	resp, err := evaluate(changes, cmd)
+	now := r.store.Clock.Now()
+	if d := b.req.Header.Deadline; d != nil && pb.ToHLC(d).Less(now) {
+		return settle(nil, context.DeadlineExceeded)
+	}
+	cmd := &pb.Command{Now: pb.FromHLC(now), Batch: b.req}
+	changes := lsm.NewWriteBuffer(r.store.Engine)
+	resp, err := evaluate(changes, r.Descriptor(), cmd)
 	if err != nil || resp.Error != nil {
 		return settle(resp, err)
 	}
@@ -181,7 +196,7 @@ func (r *Replica) giveWay(ctx context.Context, l *leadership, b *batch,
 			PushTxn: &pb.PushTxnRequest{Intent: in, Above: conflict.Above,
 				PusherId: b.txn().GetId(), PusherPriority: b.txn().GetPriority()}}})
 	}
-	resp, err := r.Send(ctx, push)
+	resp, err := r.store.Sender.Batch(ctx, push)
 	if err != nil {
 		return err
 	}
@@ -192,9 +207,10 @@ func (r *Replica) giveWay(ctx context.Context, l *leadership, b *batch,
 		pushed := resp.Responses[i].GetPushTxn()
 		resolve.Requests = append(resolve.Requests, &pb.RequestUnion{Value: &pb.RequestUnion_ResolveIntent{
 			ResolveIntent: &pb.ResolveIntentRequest{
-				Key: in.Key, TxnId: in.TxnId, Status: pushed.Status, Timestamp: pushed.WriteTimestamp}}})
+				Key: in.Key, TxnId: in.TxnId, Status: pushed.Status, Timestamp: pushed.WriteTimestamp,
+				LeaveRecord: true}}})
 	}
-	_, err = r.Send(ctx, resolve)
+	_, err = r.Send(ctx, resolve) // if the keys have left the range, the batch will find out
 	return err
 }
 
@@ -218,8 +234,16 @@ func newBatch(req *pb.BatchRequest) *batch {
 
 func (b *batch) txn() *pb.TxnMeta { return b.req.Header.Txn }
 
-func (b *batch) command(clock *hlc.Clock) *pb.Command {
-	return &pb.Command{Now: pb.FromHLC(clock.Now()), Batch: b.req}
+// timestamps returns those that the batch brings from elsewhere. The leader's clock has
+// to be ahead of all that it writes.
+func (b *batch) timestamps() []hlc.Timestamp {
+	out := []hlc.Timestamp{b.readTimestamp(), b.writeTimestamp()}
+	for _, ru := range b.req.Requests {
+		if v := ru.GetResolveIntent(); v != nil {
+			out = append(out, pb.ToHLC(v.Timestamp))
+		}
+	}
+	return out
 }
 
 func (b *batch) readTimestamp() hlc.Timestamp {
@@ -247,30 +271,31 @@ func (b *batch) raiseWriteTimestamp(to hlc.Timestamp) {
 	}
 }
 
-func (b *batch) observed(node uint64) *pb.Timestamp { return b.txn().GetObserved()[int32(node)] }
-
-// fixReadTimestamp settles what the batch can see.
+// fixReadTimestamp settles what the batch can see. It returns what its transaction has to
+// remember about this node.
 //
 // The leader's clock is ahead of every value it has. So whatever turns up later
 // with a higher timestamp was written after this moment, hence after the batch's
-// transaction began, and is not uncertain.
-func (b *batch) fixReadTimestamp(node uint64, clock *hlc.Clock) {
+// transaction began, and is not uncertain. That does not need to be this moment, but
+// can be the first time the transaction came here, or the time the node began to lead
+// this range if that was later.
+func (b *batch) fixReadTimestamp(node int32, since hlc.Timestamp, clock *hlc.Clock) (observed map[int32]*pb.Timestamp) {
 	txn := b.txn()
 	if txn == nil {
 		if b.req.Header.Timestamp == nil {
 			b.req.Header.Timestamp = pb.FromHLC(clock.Now())
 		}
-		return
+		return nil
 	}
-	if b.observed(node) == nil {
-		if txn.Observed == nil {
-			txn.Observed = make(map[int32]*pb.Timestamp)
-		}
-		txn.Observed[int32(node)] = pb.FromHLC(clock.Now())
+	seen := txn.Observed[node]
+	if seen == nil {
+		seen = pb.FromHLC(clock.Now())
 	}
-	if observed := b.observed(node); pb.ToHLC(observed).Less(pb.ToHLC(txn.MaxTimestamp)) {
-		txn.MaxTimestamp = observed
+	if limit := later(pb.ToHLC(seen), since); limit.Less(pb.ToHLC(txn.MaxTimestamp)) {
+		txn.MaxTimestamp = pb.FromHLC(limit)
 	}
+	txn.Observed = nil // it has served its purpose
+	return map[int32]*pb.Timestamp{node: seen}
 }
 
 // raiseAboveReads moves the batch's writes past every read they would invalidate.
@@ -296,65 +321,54 @@ func (b *batch) raiseAboveReads(reads *tscache.Cache) {
 
 // finish makes the successful batch known to others: writers have to respect its
 // reads, and whoever waits for an intent it resolved can go on.
-func (b *batch) finish(l *leadership) {
+func (b *batch) finish(l *leadership, resp *pb.BatchResponse) {
 	read := tscache.Read{Timestamp: b.readTimestamp(), Txn: pb.ToTxnID(b.txn().GetId())}
-	for _, ru := range b.req.Requests {
-		if span, ok := readSpan(ru); ok {
+	for i, ru := range b.req.Requests {
+		switch v := ru.Value.(type) {
+		case *pb.RequestUnion_Get, *pb.RequestUnion_Refresh:
+			l.reads.Add(ru.Span(nil), read)
+		case *pb.RequestUnion_Scan:
+			span := ru.Span(nil)
+			if resume := resp.Responses[i].GetScan().ResumeKey; resume != nil {
+				span.End = resume
+			}
 			l.reads.Add(span, read)
+		case *pb.RequestUnion_ResolveIntent:
+			l.locks.Release(v.ResolveIntent.Key)
+		case *pb.RequestUnion_EndTxn:
+			for _, key := range v.EndTxn.Keys {
+				l.locks.Release(key)
+			}
 		}
-		if v := ru.GetResolveIntent(); v != nil {
-			l.locks.Release(v.Key)
-		}
-		for _, key := range ru.GetEndTxn().GetKeys() {
-			l.locks.Release(key)
-		}
-	}
-}
-
-// readSpan returns the keys a request reads, or false if it is not a read.
-func readSpan(ru *pb.RequestUnion) (keys.Span, bool) {
-	switch v := ru.Value.(type) {
-	case *pb.RequestUnion_Get:
-		return keys.Point(v.Get.Key), true
-	case *pb.RequestUnion_Scan:
-		return keys.Span{Start: v.Scan.StartKey, End: v.Scan.EndKey}, true
-	case *pb.RequestUnion_Refresh:
-		return keys.Span{Start: v.Refresh.StartKey, End: v.Refresh.EndKey}, true
-	default:
-		return keys.Span{}, false
 	}
 }
 
 // accesses lists the keys whose state decides the outcome of the batch, or is
-// changed by it.
-func (b *batch) accesses() []concurrency.Access {
-	record := func(txnID []byte) keys.Span { return keys.Point(keys.TxnRecord(txnID)) }
-	var out []concurrency.Access
+// changed by it. They include the range's descriptor; see Replica.changeDescriptor.
+func (b *batch) accesses(rangeID int64) []concurrency.Access {
+	record := func(anchor, txnID []byte) keys.Span { return keys.Point(keys.TxnRecord(anchor, txnID)) }
+	own := record(b.txn().GetAnchor(), b.txn().GetId())
+	out := []concurrency.Access{{Span: keys.Point(descriptorKey(rangeID))}}
 	if b.txn().GetActiveSince() != nil {
-		out = append(out, concurrency.Access{Span: record(b.txn().Id)})
+		out = append(out, concurrency.Access{Span: own})
 	}
 	for _, ru := range b.req.Requests {
 		write := func(span keys.Span) { out = append(out, concurrency.Access{Span: span, Write: true}) }
 		switch v := ru.Value.(type) {
-		case *pb.RequestUnion_Put:
-			write(keys.Point(v.Put.Key))
-		case *pb.RequestUnion_Delete:
-			write(keys.Point(v.Delete.Key))
-		case *pb.RequestUnion_ResolveIntent:
-			write(keys.Point(v.ResolveIntent.Key))
+		case *pb.RequestUnion_Put, *pb.RequestUnion_Delete, *pb.RequestUnion_ResolveIntent:
+			write(ru.Span(nil))
 		case *pb.RequestUnion_PushTxn:
-			write(record(v.PushTxn.GetIntent().GetTxnId()))
+			in := v.PushTxn.GetIntent()
+			write(record(in.GetTxnAnchor(), in.GetTxnId()))
 		case *pb.RequestUnion_EndTxn:
-			write(record(b.txn().GetId()))
+			write(own)
 			for _, key := range v.EndTxn.Keys {
 				write(keys.Point(key))
 			}
 		case *pb.RequestUnion_HeartbeatTxn, *pb.RequestUnion_RemoveTxn:
-			write(record(b.txn().GetId()))
+			write(own)
 		default:
-			if span, ok := readSpan(ru); ok {
-				out = append(out, concurrency.Access{Span: span})
-			}
+			out = append(out, concurrency.Access{Span: ru.Span(nil)})
 		}
 	}
 	return out

@@ -4,8 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"time"
 
@@ -31,7 +29,6 @@ var (
 	keyClusterID  = keys.Local("cluster-id")
 	keyNodeID     = keys.Local("node-id")
 	keyNextNodeID = keys.Local("next-node-id")
-	keyRaftGroup  = keys.Local("raft-group")
 )
 
 // Bootstrap initializes a brand-new single-node cluster.
@@ -152,51 +149,6 @@ func (a *NodeIDAllocator) Allocate() (NodeID, error) {
 		return 0, err
 	}
 	return next, nil
-}
-
-// saveRaftGroup records which NodeID was found at each member address.
-func saveRaftGroup(engine storage.Engine, addrs []string, ids []uint64) error {
-	group := make(map[string]uint64, len(addrs))
-	for i, addr := range addrs {
-		group[addr] = ids[i]
-	}
-	data, err := json.Marshal(group)
-	if err != nil {
-		return err
-	}
-	if err := engine.Put(keyRaftGroup, data); err != nil {
-		return fmt.Errorf("write raft group: %w", err)
-	}
-	return nil
-}
-
-// loadRaftGroup returns the stored NodeIDs for addrs, in order. It returns nil
-// if no group was stored, or if the stored one has other addresses, in which
-// case they have to be discovered again.
-func loadRaftGroup(engine storage.Engine, addrs []string) ([]uint64, error) {
-	data, err := engine.Get(keyRaftGroup)
-	if errors.Is(err, storage.ErrKeyNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read raft group: %w", err)
-	}
-	var group map[string]uint64
-	if err := json.Unmarshal(data, &group); err != nil {
-		return nil, fmt.Errorf("decode raft group: %w", err)
-	}
-	if len(group) != len(addrs) {
-		return nil, nil
-	}
-	ids := make([]uint64, len(addrs))
-	for i, addr := range addrs {
-		id, ok := group[addr]
-		if !ok {
-			return nil, nil
-		}
-		ids[i] = id
-	}
-	return ids, nil
 }
 
 func writeNodeID(engine storage.Engine, id NodeID) error {

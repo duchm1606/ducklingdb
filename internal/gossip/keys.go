@@ -6,6 +6,8 @@ const (
 	KeyNodeDescPrefix     = "node-desc:"
 	KeyStoreDescPrefix    = "store-desc:"
 	KeyNodeLivenessPrefix = "node-liveness:"
+	// KeyFirstRange has the descriptor of the range where the index of all others is.
+	KeyFirstRange = "first-range"
 )
 
 func MakeNodeDescKey(nodeID int32) string {

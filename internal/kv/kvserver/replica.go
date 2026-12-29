@@ -13,19 +13,10 @@ import (
 	"github.com/duchm1606/ducklingdb/internal/raft"
 	"github.com/duchm1606/ducklingdb/internal/storage"
 	"github.com/duchm1606/ducklingdb/internal/storage/lsm"
-	"github.com/duchm1606/ducklingdb/internal/util/hlc"
 	"google.golang.org/protobuf/proto"
 )
 
 const tickInterval = 10 * time.Millisecond
-
-// snapshotThreshold is the fewest applied entries beyond the log's start that
-// justify a snapshot. On top of it, the entries applied since the last snapshot
-// must add up to at least that snapshot's size. A snapshot copies the entire
-// state machine, so taking one every fixed number of writes would make each
-// write slower as the data grows; waiting for as many bytes of log as the
-// snapshot costs keeps the overhead proportional to what is written.
-const snapshotThreshold uint64 = 8
 
 // proposal asks the Ready loop to replicate a command. The loop calls done exactly
 // once, unless the replica stops first.
@@ -35,30 +26,6 @@ type proposal struct {
 	leadership *leadership
 	data       []byte
 	done       func(*pb.BatchResponse, error)
-}
-
-// snapshotRequest asks the Ready loop to create a snapshot on the caller's
-// behalf. Snapshotting reads the RawNode, the log storage and the engine — all
-// of which run() mutates — so it must execute on the run() goroutine rather
-// than the caller's.
-//
-// The request carries no index: the loop picks the applied watermark itself.
-// Letting the caller supply one made the snapshot's label and its contents
-// disagree — see CreateSnapshot.
-type snapshotRequest struct {
-	respC chan snapshotResponse
-}
-
-type snapshotResponse struct {
-	meta raft.SnapshotMetadata
-	err  error
-}
-
-// appliedQuery asks the Ready loop for its applied watermark. Served on the
-// loop so the answer is a real read of rn.Applied() rather than a mirror that
-// can lag it.
-type appliedQuery struct {
-	respC chan uint64
 }
 
 // pendingProposal is a command in the log whose proposer is waiting. The term
@@ -85,106 +52,127 @@ type readBatch struct {
 var (
 	// ErrNotLeader means this replica cannot serve the request, and that a
 	// rejected command was not and will not be applied, so it is safe to retry
-	// elsewhere. The server layer maps it to a typed pb.NotLeaderError with the
-	// leader's address.
+	// elsewhere.
 	ErrNotLeader = raft.ErrNotLeader
 	// ErrAmbiguous means the command may or may not have been applied.
 	ErrAmbiguous = errors.New("command outcome is unknown")
 	errStopped   = errors.New("replica stopped")
 )
 
-// Replica is one member of a Raft group. It runs the Ready loop, which persists log
-// entries, sends messages to peers and applies committed commands to the engine,
-// and, while it leads the group, serves requests; see Send.
+// Replica is one member of a range's Raft group. It runs the Ready loop, which persists
+// log entries, sends messages to the other members and applies committed commands to the
+// engine, and, while it leads the group, serves requests; see Send.
 type Replica struct {
-	id      uint64
+	store   *Store
+	rangeID int64
+	id      uint64 // in the Raft group
 	rn      *raft.RawNode
-	storage *raft.LSMLogStorage
-	engine  storage.Engine
-	clock   *hlc.Clock
+	log     *raft.LogStorage
 
-	propc    chan proposal
-	readc    chan readRequest
-	stepc    chan raft.Message
-	snapc    chan snapshotRequest
-	appliedc chan appliedQuery
-	ticker   *time.Ticker
+	propc     chan proposal
+	readc     chan readRequest
+	stepc     chan *pb.RaftMessage
+	snapshotc chan *incomingSnapshot
+	sentc     chan sentSnapshot
 
-	// Touched only on the run() goroutine.
+	// Touched only by the loop.
 	pending        map[uint64]pendingProposal // by log index
 	queuedReads    []readRequest              // not yet part of a leadership check
 	checkingReads  map[uint64][]readRequest   // by ReadState.Seq
 	confirmedReads []readBatch                // waiting for apply, in index order
+	nodes          map[uint64]int32           // where members of the group are
+	incoming       *incomingSnapshot          // while Raft decides about it
+	noSnapshotTill map[uint64]time.Time       // when a member may get the next one
 
-	// lastSnapIndex is the index of the most recent snapshot this replica has
-	// created or installed. Tracked in-process (rather than read from storage
-	// every cycle, which would deserialize the whole snapshot) so the Ready
-	// loop can decide truncation cheaply. Touched only on the run() goroutine.
-	lastSnapIndex uint64
-	lastSnapBytes int // size of that snapshot; 0 if unknown after a restart
-	logBytes      int // command bytes applied since then
+	// The log is cut at an index before which all is applied, once there is enough after
+	// it. So the entries to discard are those up to retained; at least retainedBytes of
+	// applied ones follow.
+	retained      uint64
+	retainedBytes int
 
-	// sendFn delivers outbound Raft messages.
-	// In production: sendFn sends via gRPC. In tests: delivers in-process.
-	sendFn func([]raft.Message)
+	desc       atomic.Pointer[pb.RangeDescriptor] // changed by the loop; see changeDescriptor
+	leaderNode atomic.Int32                       // the leader as far as this replica knows, or 0
+	leading    atomic.Pointer[leadership]         // non-nil while that is this replica
+	written    atomic.Int64                       // bytes of all commands applied since the start
 
-	leadID  atomic.Uint64              // the leader as far as this replica knows, or 0
-	leading atomic.Pointer[leadership] // non-nil while that is this replica
-
-	ctx    context.Context // canceled by Stop, with errStopped as cause
-	cancel context.CancelCauseFunc
-	loop   sync.WaitGroup // the run() goroutine
+	ctx     context.Context // canceled by signalStop, with errStopped as cause
+	cancel  context.CancelCauseFunc
+	stopped sync.WaitGroup // the loop, and snapshots being sent
 }
 
-// NewReplica constructs a Replica. sendFn delivers outbound messages.
-func NewReplica(id uint64, rn *raft.RawNode, logStorage *raft.LSMLogStorage,
-	engine storage.Engine, clock *hlc.Clock, sendFn func([]raft.Message)) *Replica {
-	r := &Replica{
-		id:       id,
-		rn:       rn,
-		storage:  logStorage,
-		engine:   engine,
-		clock:    clock,
-		propc:    make(chan proposal, 64),
-		readc:    make(chan readRequest, 64),
-		stepc:    make(chan raft.Message, 64),
-		snapc:    make(chan snapshotRequest),
-		appliedc: make(chan appliedQuery),
-		ticker:   time.NewTicker(tickInterval),
-		pending:  make(map[uint64]pendingProposal),
-		sendFn:   sendFn,
-
-		checkingReads: make(map[uint64][]readRequest),
+// newReplica returns the replica of a range that has been stored in the engine, or that
+// is about to be created from a snapshot.
+func newReplica(s *Store, desc *pb.RangeDescriptor) (*Replica, error) {
+	self := desc.Replica(s.NodeID)
+	if self == nil {
+		return nil, fmt.Errorf("range %d has no replica on node %d", desc.RangeId, s.NodeID)
 	}
+	logStorage, err := raft.OpenLogStorage(s.Engine, raftPrefix(desc.RangeId))
+	if err != nil {
+		return nil, err
+	}
+	var members []uint64
+	for _, m := range desc.Replicas {
+		members = append(members, m.ReplicaId)
+	}
+	rn, err := raft.NewRawNode(self.ReplicaId, members, logStorage)
+	if err != nil {
+		return nil, err
+	}
+	r := &Replica{
+		store:     s,
+		rangeID:   desc.RangeId,
+		id:        self.ReplicaId,
+		rn:        rn,
+		log:       logStorage,
+		propc:     make(chan proposal, 64),
+		readc:     make(chan readRequest, 64),
+		stepc:     make(chan *pb.RaftMessage, 256),
+		snapshotc: make(chan *incomingSnapshot),
+		sentc:     make(chan sentSnapshot),
+		pending:   make(map[uint64]pendingProposal),
+
+		checkingReads:  make(map[uint64][]readRequest),
+		nodes:          make(map[uint64]int32),
+		noSnapshotTill: make(map[uint64]time.Time),
+		retained:       rn.Applied(),
+	}
+	r.desc.Store(desc)
+	r.learnNodes(desc)
 	r.ctx, r.cancel = context.WithCancelCause(context.Background())
-	return r
+	if len(members) == 1 {
+		rn.Campaign() // there is no one to wait for
+	}
+	return r, nil
 }
 
-// Start begins the Ready loop goroutine.
-//
-// The ticker is created in NewReplica, not here: Stop() reads r.ticker, and a
-// Replica can now be started from one goroutine (the peer-resolution retry) and
-// stopped from another (Node.Stop), which raced on that field. Creating it at
-// construction also means Stop() is safe on a Replica that was never started.
-func (r *Replica) Start() {
-	r.loop.Go(r.run)
+func (r *Replica) learnNodes(desc *pb.RangeDescriptor) {
+	for _, m := range desc.Replicas {
+		r.nodes[m.ReplicaId] = m.NodeId
+	}
 }
 
-// Stop shuts down the Ready loop and waits for it to finish, after which the
-// engine may be closed. Safe to call multiple times.
-func (r *Replica) Stop() {
-	r.signalStop()
-	r.loop.Wait()
+// start begins the Ready loop. If there is an initial snapshot, it comes before all else.
+func (r *Replica) start(initial *incomingSnapshot) {
+	r.stopped.Go(func() {
+		if initial != nil {
+			if err := r.receiveSnapshot(initial); err != nil {
+				r.halt(err)
+				return
+			}
+		}
+		r.run()
+	})
 }
 
-func (r *Replica) signalStop() {
-	r.cancel(errStopped)
-	r.ticker.Stop()
-}
+func (r *Replica) signalStop() { r.cancel(errStopped) }
 
-// Lead returns the current leader ID as seen by this replica.
-// Safe to call from any goroutine.
-func (r *Replica) Lead() uint64 { return r.leadID.Load() }
+// Descriptor returns the descriptor of the range as far as this replica has applied the
+// log. It must not be modified.
+func (r *Replica) Descriptor() *pb.RangeDescriptor { return r.desc.Load() }
+
+// LeaderNode returns the node that leads the range as far as this replica knows, or 0.
+func (r *Replica) LeaderNode() int32 { return r.leaderNode.Load() }
 
 // propose replicates cmd and returns what settle makes of its outcome.
 //
@@ -221,7 +209,7 @@ func (r *Replica) propose(ctx context.Context, l *leadership, cmd *pb.Command,
 // state then reflects every command acknowledged, by any node, before the call.
 // See raft.RawNode.ReadIndex for why the leader has to ask.
 func (r *Replica) ReadBarrier(ctx context.Context) error {
-	if r.leadID.Load() != r.id {
+	if r.leading.Load() == nil {
 		return ErrNotLeader
 	}
 	doneCh := make(chan error, 1) // buffered: the loop must not block on us
@@ -242,30 +230,24 @@ func (r *Replica) ReadBarrier(ctx context.Context) error {
 	}
 }
 
-// Step delivers an inbound Raft message from a peer.
-//
-// Messages carry the sender's clock, and this replica's clock moves past it. A new
-// leader depends on that. Its predecessor could only answer reads with the consent
-// of a quorum, and only received the votes of a quorum itself; so some voter took
-// part in both. Hence its clock is ahead of every timestamp that was read, and of
-// every one that was written, under any earlier leader.
-func (r *Replica) Step(msg raft.Message) {
-	r.clock.Update(msg.Clock)
+// step delivers a message from another member. It never blocks.
+func (r *Replica) step(m *pb.RaftMessage) {
 	select {
-	case r.stepc <- msg:
-	default:
-		log.Printf("replica %d: stepc full, dropping message type=%d", r.id, msg.Type)
+	case r.stepc <- m:
+	default: // Raft can do without
 	}
 }
 
 // run is the Ready loop. Whatever has piled up while it was busy it takes in one go:
 // each round costs several disk writes, no matter how much work they are for.
 func (r *Replica) run() {
+	ticker := time.NewTicker(tickInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-r.ctx.Done():
 			return
-		case <-r.ticker.C:
+		case <-ticker.C:
 			r.rn.Tick()
 		case prop := <-r.propc:
 			group := []proposal{prop}
@@ -279,22 +261,30 @@ func (r *Replica) run() {
 				r.queuedReads = append(r.queuedReads, <-r.readc)
 			}
 		case msg := <-r.stepc:
-			r.rn.Step(msg)
+			r.stepRaft(msg)
 			for len(r.stepc) > 0 {
-				r.rn.Step(<-r.stepc)
+				r.stepRaft(<-r.stepc)
 			}
-		case req := <-r.snapc:
-			meta, err := r.createSnapshotOnLoop()
-			req.respC <- snapshotResponse{meta: meta, err: err}
-		case q := <-r.appliedc:
-			q.respC <- r.rn.Applied()
+		case in := <-r.snapshotc:
+			if err := r.receiveSnapshot(in); err != nil {
+				r.halt(err)
+				return
+			}
+		case sent := <-r.sentc:
+			r.snapshotSent(sent)
 		}
-		r.startQueuedReads()
-		if err := r.handleReady(); err != nil {
-			r.halt(err)
-			return
+		for r.startQueuedReads(); r.rn.HasReady(); r.startQueuedReads() {
+			if err := r.handleReady(); err != nil {
+				r.halt(err)
+				return
+			}
 		}
 	}
+}
+
+func (r *Replica) stepRaft(m *pb.RaftMessage) {
+	r.nodes[m.From] = m.FromNode
+	r.rn.Step(raftMessageFromProto(m))
 }
 
 // halt takes the replica out of service after a failure to persist Raft state.
@@ -302,9 +292,9 @@ func (r *Replica) run() {
 // that is not on disk, which can lose committed writes for the whole group. A
 // stopped replica only costs its group one member.
 func (r *Replica) halt(err error) {
-	log.Printf("replica %d: HALTED, no longer participating in Raft: %v", r.id, err)
+	log.Printf("%s: HALTED, no longer participating in Raft: %v", r, err)
 	r.leading.Store(nil)
-	r.leadID.Store(0)
+	r.leaderNode.Store(0)
 	r.signalStop()
 }
 
@@ -340,7 +330,7 @@ func (r *Replica) appendProposals(group []proposal) {
 func (r *Replica) updateLeadership(s raft.SoftState) {
 	switch l := r.leading.Load(); {
 	case s.RaftState == raft.StateLeader && l == nil:
-		r.leading.Store(newLeadership(r.ctx, r.rn.Term(), r.clock.Now()))
+		r.leading.Store(newLeadership(r.ctx, r.rn.Term(), r.store.Clock.Now()))
 	case s.RaftState != raft.StateLeader:
 		r.leading.Store(nil)
 		if l != nil {
@@ -348,7 +338,7 @@ func (r *Replica) updateLeadership(s raft.SoftState) {
 		}
 		r.failReads(ErrNotLeader)
 	}
-	r.leadID.Store(s.Lead)
+	r.leaderNode.Store(r.nodes[s.Lead])
 }
 
 // startQueuedReads begins a leadership check covering every queued read. Right
@@ -400,30 +390,34 @@ func finishReads(reads []readRequest, err error) {
 // handleReady carries out one round of work for the RawNode. An error means
 // Raft state could not be persisted; nothing after the failed step has happened.
 func (r *Replica) handleReady() error {
-	if !r.rn.HasReady() {
-		return nil
+	rd, err := r.rn.Ready()
+	if err != nil {
+		return err
 	}
-	rd := r.rn.Ready()
-
 	if rd.SoftState != nil {
 		r.updateLeadership(*rd.SoftState)
 	}
 
 	// All that has to be stored goes into one atomic write, so a crash cannot expose
 	// anything in between, and the disk is waited for at most once.
-	// Only a snapshot goes first, because entries are applied on top of it.
-	if !rd.Snapshot.IsEmpty() {
-		if err := r.installSnapshot(rd.HardState, rd.Snapshot); err != nil {
-			return fmt.Errorf("install snapshot at index %d: %w", rd.Snapshot.Metadata.Index, err)
-		}
+	b := r.store.Engine.NewBatch()
+	var done *application
+	if rd.Snapshot.IsEmpty() {
+		done, err = r.apply(b, rd.CommittedEntries)
+	} else {
+		// Nothing else has happened since it was received, so there are no entries.
+		err = r.stageSnapshot(b, rd.Snapshot)
 	}
-	b := r.engine.NewBatch()
-	if err := r.storage.StageReady(b, rd); err != nil {
+	if err != nil {
 		return err
 	}
-	answer, err := r.apply(b, rd.CommittedEntries)
-	if err != nil {
-		return fmt.Errorf("apply: %w", err)
+	if err := r.log.StageReady(b, rd); err != nil {
+		return err
+	}
+	if len(rd.CommittedEntries) > 0 {
+		if err := r.log.StageApplied(b, rd.CommittedEntries[len(rd.CommittedEntries)-1].Index); err != nil {
+			return err
+		}
 	}
 	r.sendMessages(rd.Messages, true)
 	commit := b.CommitNoSync
@@ -434,226 +428,133 @@ func (r *Replica) handleReady() error {
 		return err
 	}
 	r.sendMessages(rd.Messages, false)
-	answer()
+	if !rd.Snapshot.IsEmpty() {
+		r.finishSnapshot(rd.Snapshot)
+	}
+	if done != nil {
+		if err := r.finishApply(done); err != nil {
+			return err
+		}
+	}
 	r.rn.Advance(rd)
+	if done != nil && len(done.changes) > 0 {
+		r.rn.Beat() // so that the others apply it, too, without delay
+	}
 	r.releaseReads(rd.ReadStates)
-
-	// Bound the log: snapshot past the threshold and truncate up to the safe
-	// point. Runs after Advance so it reads the post-Advance applied watermark.
-	r.maybeSnapshotAndCompact()
-	return nil
+	for _, to := range rd.NeedSnapshot {
+		if err := r.startSnapshot(to); err != nil {
+			return err
+		}
+	}
+	return r.trimLog()
 }
 
 // sendMessages sends those of msgs that precede the sync, or the others.
 func (r *Replica) sendMessages(msgs []raft.Message, precedingSync bool) {
-	var out []raft.Message
-	now := r.clock.Now()
+	out := make(map[int32][]raft.Message)
 	for _, m := range msgs {
-		if m.PrecedesSync() == precedingSync {
-			m.Clock = now
-			out = append(out, m)
+		if node := r.nodes[m.To]; node != 0 && m.PrecedesSync() == precedingSync {
+			out[node] = append(out[node], m)
 		}
 	}
-	if len(out) > 0 {
-		r.sendFn(out)
+	for node, msgs := range out {
+		r.store.send(node, r.rangeID, msgs)
 	}
 }
 
-// maybeSnapshotAndCompact bounds Raft log growth. Once more than
-// snapshotThreshold applied entries have accumulated beyond the log's start it
-// captures a snapshot at the applied watermark; then, every cycle, it truncates
-// the log up to CompactableIndex — which may stop short of the snapshot when a
-// lagging follower still needs earlier entries. Re-running the truncation each
-// cycle means the log shrinks as soon as that follower is caught up (via the
-// MsgSnap that sendAppend ships it).
-func (r *Replica) maybeSnapshotAndCompact() {
-	applied := r.rn.Applied()
-	first, err := r.storage.FirstIndex()
-	if err != nil {
-		return
+// trimLog discards old entries when there are enough newer ones. What is left are between
+// LogRetention and twice as many bytes of applied entries, so that a member that was away
+// for a moment can catch up without a snapshot.
+func (r *Replica) trimLog() error {
+	if r.retainedBytes < r.store.LogRetention {
+		return nil
 	}
-	// Capture a fresh snapshot once enough entries have piled up beyond the log
-	// start, and only if we do not already have one at this watermark.
-	if applied > r.lastSnapIndex && applied+1 >= first+snapshotThreshold && r.logBytes >= r.lastSnapBytes {
-		if _, err := r.createSnapshotOnLoop(); err != nil {
-			log.Printf("replica %d: auto-snapshot at applied %d: %v", r.id, applied, err)
+	if to := min(r.retained, r.rn.CompactableIndex()); to >= r.log.FirstIndex() {
+		b := r.store.Engine.NewBatch()
+		if err := r.log.StageCompact(b, to); err != nil {
+			return err
+		}
+		if err := b.CommitNoSync(); err != nil {
+			return err
 		}
 	}
-	// Advance truncation toward the safe point. A snapshot may have been
-	// created earlier, and a lagging follower may have just acked one.
-	if r.lastSnapIndex == 0 {
-		return
-	}
-	compactTo := r.rn.CompactableIndex(r.lastSnapIndex)
-	if compactTo+1 > first {
-		if err := r.storage.Compact(compactTo); err != nil {
-			log.Printf("replica %d: compact to %d: %v", r.id, compactTo, err)
-		}
-	}
-}
-
-// noteSnapshot records that snap is now the most recent snapshot.
-func (r *Replica) noteSnapshot(snap raft.Snapshot) {
-	r.lastSnapIndex = snap.Metadata.Index
-	r.lastSnapBytes = len(snap.Data)
-	r.logBytes = 0
-}
-
-// installSnapshot replaces this replica's state machine and Raft log with the
-// leader's snapshot in one atomic write.
-func (r *Replica) installSnapshot(hs raft.HardState, snap raft.Snapshot) error {
-	b := r.engine.NewBatch()
-	if err := stageClearStateMachine(r.engine, b); err != nil {
-		return fmt.Errorf("clear: %w", err)
-	}
-	if err := stageEngineSnapshot(b, snap.Data); err != nil {
-		return err
-	}
-	if err := r.storage.StageSnapshot(b, hs, snap); err != nil {
-		return err
-	}
-	if err := b.Commit(); err != nil {
-		return err
-	}
-	r.noteSnapshot(snap)
-	log.Printf("replica %d: installed snapshot at index %d term %d (%d bytes)",
-		r.id, snap.Metadata.Index, snap.Metadata.Term, len(snap.Data))
-
-	// The snapshot skips over individual entries, so whether a command we
-	// proposed at one of these indexes was committed can no longer be known.
-	for index, p := range r.pending {
-		if index <= snap.Metadata.Index {
-			p.done(nil, ErrAmbiguous)
-			delete(r.pending, index)
-		}
-	}
+	r.retained, r.retainedBytes = r.rn.Applied(), 0
 	return nil
 }
 
-// CreateSnapshot captures the current state of the engine as a Raft snapshot
-// and returns the snapshot's metadata.
-//
-// Concurrency: the work runs on the run() goroutine, not the caller's. It reads
-// the RawNode, the log storage and the engine, all of which the Ready loop
-// mutates; doing it inline on the caller's goroutine is a data race, which the
-// race detector reported as RawNode.Applied racing RaftLog.appliedTo.
-//
-// The applied index is chosen *on the loop*, which is what makes the snapshot's
-// label agree with its contents. An earlier version took the index as a
-// parameter, so callers read the watermark on their own goroutine and passed it
-// in; the loop could then apply further entries before serializing, producing a
-// snapshot labelled index N whose data reflected N+k. On install the receiver
-// set applied = N and re-applied N+1…N+k over state that already contained
-// them. That was masked only by MVCC apply happening to be idempotent.
-func (r *Replica) CreateSnapshot() (raft.SnapshotMetadata, error) {
-	respC := make(chan snapshotResponse, 1)
-	select {
-	case r.snapc <- snapshotRequest{respC: respC}:
-	case <-r.ctx.Done():
-		return raft.SnapshotMetadata{}, errStopped
-	}
-	select {
-	case resp := <-respC:
-		return resp.meta, resp.err
-	case <-r.ctx.Done():
-		return raft.SnapshotMetadata{}, errStopped
-	}
+// application is the outcome of applying committed entries.
+type application struct {
+	entries []raft.Entry
+	resps   []*pb.BatchResponse // one for each entry that is a command
+	changes []*pb.DescriptorChange
 }
 
-// AppliedIndex returns the RawNode's applied watermark, read on the run()
-// goroutine. Safe from any goroutine; reading r.rn.Applied() directly is not.
-//
-// This is a request on the loop rather than an atomic mirror updated at the end
-// of handleReady: a mirror reports 0 on a restarted-but-idle replica whose
-// durable applied index is non-zero, and lags mid-cycle.
-func (r *Replica) AppliedIndex() uint64 {
-	respC := make(chan uint64, 1)
-	select {
-	case r.appliedc <- appliedQuery{respC: respC}:
-	case <-r.ctx.Done():
-		return 0
-	}
-	select {
-	case v := <-respC:
-		return v
-	case <-r.ctx.Done():
-		return 0
-	}
-}
-
-// createSnapshotOnLoop performs the snapshot. It must only be called from
-// run(), and it reads the applied watermark itself so the snapshot's index and
-// its data are taken at the same instant.
-func (r *Replica) createSnapshotOnLoop() (raft.SnapshotMetadata, error) {
-	appliedIndex := r.rn.Applied()
-	term, err := r.rn.LogTerm(appliedIndex)
-	if err != nil {
-		return raft.SnapshotMetadata{}, fmt.Errorf("snapshot: term for index %d: %w",
-			appliedIndex, err)
-	}
-	data, err := serializeEngineState(r.engine)
-	if err != nil {
-		return raft.SnapshotMetadata{}, err
-	}
-	snap := raft.Snapshot{
-		Metadata: raft.SnapshotMetadata{Index: appliedIndex, Term: term},
-		Data:     data,
-	}
-	if err := r.storage.SaveSnapshot(snap); err != nil {
-		return raft.SnapshotMetadata{}, fmt.Errorf("snapshot: save: %w", err)
-	}
-	r.noteSnapshot(snap)
-	// Truncate only up to the safe point, not blindly to appliedIndex. If a
-	// follower still needs entries at or below appliedIndex and has not yet
-	// received a snapshot, CompactableIndex caps truncation at its match so it
-	// retains a log fallback — see RawNode.CompactableIndex. On a single node
-	// or a follower this equals appliedIndex, so behaviour there is unchanged.
-	compactTo := r.rn.CompactableIndex(appliedIndex)
-	if err := r.storage.Compact(compactTo); err != nil {
-		return raft.SnapshotMetadata{}, fmt.Errorf("snapshot: compact: %w", err)
-	}
-	return snap.Metadata, nil
-}
-
-// apply works out what committed entries do to the state machine and adds it to b,
-// together with the new applied index. So a crash can neither skip nor repeat an
-// entry. Once b is committed, answer must be called to tell the proposers.
+// apply works out what committed entries do to the state machine and adds it to b. Once
+// that is committed, finishApply must be called.
 //
 // The returned error means that the entries could not be applied at all, while other
 // replicas may have applied them. A command that is itself invalid is reported to
 // the proposer instead, because every replica rejects it alike.
-func (r *Replica) apply(b storage.Batch, entries []raft.Entry) (answer func(), _ error) {
+func (r *Replica) apply(b storage.Batch, entries []raft.Entry) (*application, error) {
 	if len(entries) == 0 {
-		return func() {}, nil
+		return nil, nil
 	}
-	state := lsm.NewWriteBuffer(r.engine)
-	resps := make([]*pb.BatchResponse, len(entries))
+	out := &application{entries: entries, resps: make([]*pb.BatchResponse, len(entries))}
+	desc := r.Descriptor()
+	state := lsm.NewWriteBuffer(r.store.Engine)
 	for i, entry := range entries {
-		r.logBytes += len(entry.Data)
+		r.retainedBytes += len(entry.Data)
 		if len(entry.Data) == 0 {
 			continue // a new leader's first entry
 		}
+		r.written.Add(int64(len(entry.Data)))
 		var cmd pb.Command
 		if err := proto.Unmarshal(entry.Data, &cmd); err != nil {
 			return nil, fmt.Errorf("decode command at index %d: %w", entry.Index, err)
 		}
-		changes := lsm.NewWriteBuffer(state)
-		resp, err := evaluate(changes, &cmd)
-		if err != nil {
-			return nil, fmt.Errorf("execute command at index %d: %w", entry.Index, err)
-		}
-		resps[i] = resp
-		if resp.Error == nil {
-			group := state.NewBatch()
-			changes.StageInto(group)
-			if err := group.Commit(); err != nil {
-				return nil, err
+		group := state.NewBatch()
+		if cmd.Change != nil {
+			ok, err := stageChange(group, desc, cmd.Change)
+			if err != nil {
+				return nil, fmt.Errorf("change range at index %d: %w", entry.Index, err)
 			}
+			out.resps[i] = &pb.BatchResponse{}
+			if ok {
+				desc = cmd.Change.Range
+				out.changes = append(out.changes, cmd.Change)
+			} else {
+				out.resps[i].Error = &pb.Error{Message: ErrRangeChanged.Error()}
+			}
+		} else {
+			changes := lsm.NewWriteBuffer(state)
+			resp, err := evaluate(changes, desc, &cmd)
+			if err != nil {
+				return nil, fmt.Errorf("execute command at index %d: %w", entry.Index, err)
+			}
+			out.resps[i] = resp
+			if resp.Error == nil {
+				changes.StageInto(group)
+			}
+		}
+		if err := group.Commit(); err != nil {
+			return nil, err
 		}
 	}
 	state.StageInto(b)
-	raft.StageApplied(b, entries[len(entries)-1].Index)
-	return func() { r.answer(entries, resps) }, nil
+	return out, nil
+}
+
+// finishApply makes known what apply has done.
+func (r *Replica) finishApply(a *application) error {
+	for _, c := range a.changes {
+		if c.SplitOff == nil {
+			r.desc.Store(c.Range)
+		} else if err := r.store.finishSplit(r, c.Range, c.SplitOff); err != nil {
+			return err
+		}
+	}
+	r.answer(a.entries, a.resps)
+	return nil
 }
 
 // answer tells the proposers of entries, which have just been applied, about the

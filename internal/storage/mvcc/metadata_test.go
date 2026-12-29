@@ -1,6 +1,7 @@
 package mvcc
 
 import (
+	"reflect"
 	"testing"
 )
 
@@ -48,7 +49,7 @@ func TestMetadata_RoundTrip_WithIntent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Txn == nil || *got.Txn != txn {
+	if got.Txn == nil || !reflect.DeepEqual(*got.Txn, txn) {
 		t.Fatalf("txn round trip failed: got %v", got.Txn)
 	}
 	if !got.HasIntent() {

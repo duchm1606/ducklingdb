@@ -1,287 +1,218 @@
 package raft
 
 import (
-	"errors"
+	"reflect"
 	"testing"
 )
 
-// --- LSMLogStorage snapshot/compact tests ---
+// A follower that has nothing in common with the leader takes over the snapshot, and
+// goes on from there.
+func TestSnapshotReplacesTheLog(t *testing.T) {
+	n := newTestNode(t, 1, []uint64{1, 2}, 5, Entry{Term: 1, Index: 1}, Entry{Term: 1, Index: 2})
+	n.received = []string{"state"}
+	at := SnapshotMetadata{Index: 10, Term: 4}
+	n.Step(Message{Type: MsgSnap, From: 2, To: 1, Term: 5, Snapshot: at})
 
-func TestLSMLogStorageSnapshotRoundtrip(t *testing.T) {
-	s := NewLSMLogStorage(newTestEngine(t))
+	rd := n.process()
+	if rd.Snapshot != at {
+		t.Fatalf("the snapshot to install is %+v, want %+v", rd.Snapshot, at)
+	}
+	if m := appendResp(t, rd); m.Reject || m.Index != 10 {
+		t.Fatalf("answered with %+v, want to have everything up to 10", m)
+	}
+	checkLog(t, n, at)
 
-	// Initially empty.
-	got, err := s.Snapshot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !got.IsEmpty() {
-		t.Fatalf("expected empty snapshot, got index=%d", got.Metadata.Index)
-	}
-
-	snap := Snapshot{
-		Metadata: SnapshotMetadata{Index: 42, Term: 7},
-		Data:     []byte("hello world"),
-	}
-	if err := s.SaveSnapshot(snap); err != nil {
-		t.Fatal(err)
-	}
-
-	got, err = s.Snapshot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Metadata.Index != 42 || got.Metadata.Term != 7 {
-		t.Fatalf("metadata mismatch: %+v", got.Metadata)
-	}
-	if string(got.Data) != "hello world" {
-		t.Fatalf("data mismatch: %q", got.Data)
+	next := Entry{Term: 5, Index: 11, Data: []byte("next")}
+	n.Step(Message{Type: MsgApp, From: 2, To: 1, Term: 5, Index: 10, LogTerm: 4, Commit: 11, Entries: []Entry{next}})
+	n.process()
+	checkLog(t, n, at, next)
+	if want := []string{"state", "next"}; !reflect.DeepEqual(n.machine, want) {
+		t.Fatalf("the state machine is %q, want %q", n.machine, want)
 	}
 }
 
-func TestLSMLogStorageFirstIndexAfterSnapshot(t *testing.T) {
-	s := NewLSMLogStorage(newTestEngine(t))
-	first, _ := s.FirstIndex()
-	if first != 1 {
-		t.Fatalf("empty store FirstIndex want 1, got %d", first)
-	}
-	if err := s.SaveSnapshot(Snapshot{Metadata: SnapshotMetadata{Index: 100, Term: 5}}); err != nil {
-		t.Fatal(err)
-	}
-	first, _ = s.FirstIndex()
-	if first != 101 {
-		t.Fatalf("post-snapshot FirstIndex want 101, got %d", first)
-	}
-}
-
-func TestLSMLogStorageTermAtSnapshotIndex(t *testing.T) {
-	s := NewLSMLogStorage(newTestEngine(t))
-	if err := s.SaveSnapshot(Snapshot{Metadata: SnapshotMetadata{Index: 100, Term: 5}}); err != nil {
-		t.Fatal(err)
-	}
-	term, err := s.Term(100)
-	if err != nil {
-		t.Fatalf("Term at snapshot index: %v", err)
-	}
-	if term != 5 {
-		t.Fatalf("Term(100) want 5, got %d", term)
-	}
-	// Below snapshot: ErrCompacted.
-	_, err = s.Term(50)
-	if !errors.Is(err, ErrCompacted) {
-		t.Fatalf("Term(50) want ErrCompacted, got %v", err)
-	}
-}
-
-func TestLSMLogStorageCompactDeletesLogEntries(t *testing.T) {
-	s := NewLSMLogStorage(newTestEngine(t))
-	entries := []Entry{
-		{Term: 1, Index: 1, Data: []byte("a")},
-		{Term: 1, Index: 2, Data: []byte("b")},
-		{Term: 1, Index: 3, Data: []byte("c")},
-		{Term: 2, Index: 4, Data: []byte("d")},
-		{Term: 2, Index: 5, Data: []byte("e")},
-	}
-	if err := persist(s, Ready{Entries: entries}); err != nil {
-		t.Fatal(err)
-	}
-	// Save a snapshot at 3, then compact.
-	if err := s.SaveSnapshot(Snapshot{Metadata: SnapshotMetadata{Index: 3, Term: 1}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Compact(3); err != nil {
-		t.Fatal(err)
-	}
-	// Entries 1..3 should be unreadable, 4..5 still there.
-	for _, idx := range []uint64{1, 2, 3} {
-		if ents, err := s.Entries(idx, idx+1); err == nil && len(ents) > 0 {
-			t.Errorf("entry %d should be compacted, got %+v", idx, ents[0])
+// What has been committed must not be replaced by something older, and what the log
+// already contains need not be.
+func TestUselessSnapshotIsNotInstalled(t *testing.T) {
+	entries := []Entry{{Term: 1, Index: 1}, {Term: 1, Index: 2}, {Term: 1, Index: 3}}
+	for name, m := range map[string]Message{
+		"already committed": {Term: 5, Snapshot: SnapshotMetadata{Index: 1, Term: 1}},
+		"in the log":        {Term: 5, Snapshot: SnapshotMetadata{Index: 3, Term: 1}},
+		"from a past term":  {Term: 4, Snapshot: SnapshotMetadata{Index: 9, Term: 1}},
+	} {
+		n := newTestNode(t, 1, []uint64{1, 2}, 5, entries...)
+		n.Step(Message{Type: MsgHeartbeat, From: 2, To: 1, Term: 5, Commit: 2})
+		m.Type, m.From, m.To = MsgSnap, 2, 1
+		n.Step(m)
+		if rd := n.process(); !rd.Snapshot.IsEmpty() {
+			t.Errorf("%s: installs %+v", name, rd.Snapshot)
+		}
+		if n.log.lastIndex() != 3 {
+			t.Errorf("%s: the log ends at %d, want 3", name, n.log.lastIndex())
 		}
 	}
-	ents, err := s.Entries(4, 6)
-	if err != nil {
-		t.Fatalf("post-compact Entries(4,6): %v", err)
+}
+
+func TestLaggingFollowerIsCaughtUpWithASnapshot(t *testing.T) {
+	nt := newTestNetwork(t, 1, 2, 3)
+	leader := stabilizeLeader(t, nt)
+	lagging := pickFollower(t, nt, leader)
+	nt.partition(lagging)
+	n := nt.nodes[leader]
+	for _, c := range []string{"a", "b", "c"} {
+		n.Propose([]byte(c))
+		nt.settle()
 	}
-	if len(ents) != 2 || string(ents[0].Data) != "d" {
-		t.Fatalf("unexpected post-compact entries: %+v", ents)
+	n.compact(n.CompactableIndex())
+	n.Propose([]byte("d"))
+	nt.settle()
+
+	nt.heal(lagging)
+	for range 3 * heartbeatTimeout {
+		nt.tickAll()
+		nt.settle()
+	}
+	if got, want := nt.nodes[lagging].machine, []string{"a", "b", "c", "d"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("the follower has %q, want %q", got, want)
+	}
+	if nt.snapshots != 1 {
+		t.Fatalf("%d snapshots were sent, want 1", nt.snapshots)
 	}
 }
 
-func TestLSMLogStorageCompactIdempotent(t *testing.T) {
-	s := NewLSMLogStorage(newTestEngine(t))
-	persist(s, Ready{Entries: []Entry{{Term: 1, Index: 1}, {Term: 1, Index: 2}}})
-	s.SaveSnapshot(Snapshot{Metadata: SnapshotMetadata{Index: 2, Term: 1}})
-	if err := s.Compact(2); err != nil {
-		t.Fatal(err)
+// The host may decide that this is not the time for a snapshot. When the follower has got
+// the start of the log in the meantime, it does not need one any more.
+func TestFollowerIsAskedAgainBeforeEachSnapshot(t *testing.T) {
+	n := newLeader(t, Entry{Term: 1, Index: 8})
+	n.Step(Message{Type: MsgAppResp, From: 2, To: 1, Term: 2, Index: 8, Reject: true, RejectHint: 0})
+	if rd := n.process(); !reflect.DeepEqual(rd.NeedSnapshot, []uint64{2}) {
+		t.Fatalf("snapshots are needed for %v, want 2", rd.NeedSnapshot)
 	}
-	// Second compact: harmless.
-	if err := s.Compact(2); err != nil {
-		t.Fatalf("repeat compact should be no-op, got %v", err)
+	n.Step(Message{Type: MsgHeartbeatResp, From: 2, To: 1, Term: 2})
+	rd := n.process()
+	if got := messagesTo(rd, 2, MsgApp); len(rd.NeedSnapshot) != 0 || len(got) != 1 || got[0].Index != 9 {
+		t.Fatalf("got %+v and snapshots are needed for %v; want to ask whether the follower has everything", got, rd.NeedSnapshot)
 	}
-}
-
-func TestLSMLogStorageLastIndexAfterCompactAll(t *testing.T) {
-	// When every log entry is compacted away, LastIndex should still report
-	// the snapshot's anchor so the Raft layer knows where the log "ends".
-	s := NewLSMLogStorage(newTestEngine(t))
-	persist(s, Ready{Entries: []Entry{{Term: 1, Index: 1}, {Term: 1, Index: 2}}})
-	s.SaveSnapshot(Snapshot{Metadata: SnapshotMetadata{Index: 2, Term: 1}})
-	if err := s.Compact(2); err != nil {
-		t.Fatal(err)
-	}
-	last, _ := s.LastIndex()
-	if last != 2 {
-		t.Fatalf("LastIndex after compact-all want 2, got %d", last)
+	n.Step(Message{Type: MsgAppResp, From: 2, To: 1, Term: 2, Index: 9, Reject: true, RejectHint: 7})
+	rd = n.process()
+	if got := messagesTo(rd, 2, MsgApp); len(rd.NeedSnapshot) != 0 || len(got) != 1 || got[0].Index != 7 {
+		t.Fatalf("got %+v and snapshots are needed for %v; want what follows on 7", got, rd.NeedSnapshot)
 	}
 }
 
-// --- RaftLog.restore ---
-
-func TestRaftLogRestoreSnapshot(t *testing.T) {
-	l := newRaftLog(newMemStorage())
-	l.append(Entry{Term: 1, Index: 1}, Entry{Term: 1, Index: 2})
-	ok := l.restore(Snapshot{Metadata: SnapshotMetadata{Index: 10, Term: 3}})
-	if !ok {
-		t.Fatal("restore should succeed when snapshot is ahead of committed")
+// startLaggingSnapshot returns a leader that has just started to send follower 2 a
+// snapshot, in a group where 3 has everything.
+func startLaggingSnapshot(t *testing.T) (*testNode, Message) {
+	n := newTestNode(t, 1, []uint64{1, 2, 3}, 1, Entry{Term: 1, Index: 8})
+	n.becomeCandidate()
+	n.becomeLeader()
+	n.Step(Message{Type: MsgAppResp, From: 3, To: 1, Term: 2, Index: n.log.lastIndex()})
+	n.process()
+	n.Step(Message{Type: MsgAppResp, From: 2, To: 1, Term: 2, Index: n.log.lastIndex() - 1, Reject: true, RejectHint: 0})
+	if rd := n.process(); !reflect.DeepEqual(rd.NeedSnapshot, []uint64{2}) {
+		t.Fatalf("snapshots are needed for %v, want 2", rd.NeedSnapshot)
 	}
-	if l.committed != 10 || l.applied != 10 {
-		t.Fatalf("post-restore committed=%d applied=%d, want both 10",
-			l.committed, l.applied)
+	m, ok := n.StartSnapshot(2)
+	if want := (SnapshotMetadata{Index: 9, Term: 2}); !ok || m.Snapshot != want {
+		t.Fatalf("the snapshot is %+v (%v), want one at %+v", m.Snapshot, ok, want)
 	}
-	if l.lastIndex() != 10 {
-		t.Fatalf("post-restore lastIndex want 10, got %d", l.lastIndex())
-	}
-	if !l.hasPendingSnapshot() {
-		t.Fatal("pendingSnapshot should be set")
-	}
-	// Term at snapshot index should answer from pendingSnapshot.
-	term, err := l.term(10)
-	if err != nil || term != 3 {
-		t.Fatalf("term(10) want 3, got term=%d err=%v", term, err)
-	}
+	return n, m
 }
 
-func TestRaftLogRestoreNoOpWhenCaughtUp(t *testing.T) {
-	l := newRaftLog(newMemStorage())
-	l.append(Entry{Term: 1, Index: 1}, Entry{Term: 1, Index: 2})
-	l.commitTo(2)
-	// Snapshot at index 1 — we're already past it.
-	ok := l.restore(Snapshot{Metadata: SnapshotMetadata{Index: 1, Term: 1}})
-	if ok {
-		t.Fatal("restore should refuse a snapshot we've already committed past")
+// While a snapshot is under way, the entries that follow on it have to stay. Else the
+// follower would need another one as soon as it has it.
+func TestLogIsKeptForASnapshotUnderWay(t *testing.T) {
+	n, m := startLaggingSnapshot(t)
+	n.Propose([]byte("a"), []byte("b"))
+	n.Step(Message{Type: MsgAppResp, From: 3, To: 1, Term: 2, Index: n.log.lastIndex()})
+	n.process()
+	if got := n.CompactableIndex(); got != m.Snapshot.Index {
+		t.Fatalf("the log can be discarded up to %d, want %d", got, m.Snapshot.Index)
 	}
-}
-
-// --- RawNode MsgSnap paths ---
-
-func TestRawNodeReceivesSnapshot(t *testing.T) {
-	ms := newMemStorage()
-	rn := NewRawNode(1, []uint64{1, 2}, ms)
-	rn.term = 5
-
-	rn.Step(Message{
-		Type:     MsgSnap,
-		From:     2,
-		To:       1,
-		Term:     5,
-		Snapshot: Snapshot{Metadata: SnapshotMetadata{Index: 100, Term: 4}, Data: []byte("state")},
-	})
-
-	if rn.state != StateFollower {
-		t.Errorf("want StateFollower, got %d", rn.state)
+	n.SnapshotSent(m, true)
+	if got, want := n.CompactableIndex(), n.log.applied; got != want {
+		t.Fatalf("afterwards the log can be discarded up to %d, want %d", got, want)
 	}
-	if rn.log.committed != 100 {
-		t.Errorf("committed want 100, got %d", rn.log.committed)
-	}
-	if !rn.log.hasPendingSnapshot() {
-		t.Fatal("pendingSnapshot should be set")
-	}
-
-	// Snapshot must surface via Ready.
-	if !rn.HasReady() {
-		t.Fatal("HasReady should be true after MsgSnap")
-	}
-	rd := rn.Ready()
-	if rd.Snapshot.IsEmpty() {
-		t.Fatal("Ready.Snapshot should be non-empty")
-	}
-	if rd.Snapshot.Metadata.Index != 100 {
-		t.Errorf("Ready.Snapshot.Index want 100, got %d", rd.Snapshot.Metadata.Index)
-	}
-	rn.Advance(rd)
-	if rn.log.hasPendingSnapshot() {
-		t.Fatal("pendingSnapshot should be cleared after Advance")
-	}
-}
-
-func TestRawNodeRejectsStaleSnapshot(t *testing.T) {
-	ms := newMemStorage()
-	rn := NewRawNode(1, []uint64{1, 2}, ms)
-	rn.term = 10
-
-	// Snapshot with lower term: should be rejected.
-	rn.Step(Message{
-		Type:     MsgSnap,
-		From:     2,
-		To:       1,
-		Term:     5, // older
-		Snapshot: Snapshot{Metadata: SnapshotMetadata{Index: 100, Term: 4}},
-	})
-
-	if rn.log.hasPendingSnapshot() {
-		t.Fatal("should not accept snapshot with lower term")
-	}
-	// Should have sent a MsgAppResp rejection.
-	rd := rn.Ready()
-	rejectedFound := false
-	for _, m := range rd.Messages {
-		if m.Type == MsgAppResp && m.Reject {
-			rejectedFound = true
+	// The follower gets the rest right away.
+	for _, m := range n.process().Messages {
+		if m.To == 2 && m.Type == MsgApp && m.Index == 9 && len(m.Entries) == 2 {
+			return
 		}
 	}
-	if !rejectedFound {
-		t.Fatal("expected MsgAppResp with Reject=true for stale-term snapshot")
+	t.Fatal("the entries after the snapshot were not sent")
+}
+
+// A leader that has never heard from a member does not know what it has. It has to ask
+// when the member is back, as the log may still have all that was missed.
+func TestFollowerBackInTimeNeedsNoSnapshot(t *testing.T) {
+	nt := newTestNetwork(t, 1, 2, 3)
+	old := stabilizeLeader(t, nt)
+	nt.nodes[old].Propose([]byte("a"))
+	for range 2 * heartbeatTimeout {
+		nt.tickAll()
+	}
+	for id, n := range nt.nodes {
+		if n.log.applied < 2 {
+			t.Fatalf("node %d has not applied a", id)
+		}
+		n.compact(2)
+	}
+
+	nt.partition(old)
+	for range 3 * electionTimeoutMax { // time to elect another, and to notice that one is gone
+		nt.tickAll()
+	}
+	for id, n := range nt.nodes {
+		if id != old && n.state == StateLeader {
+			n.Propose([]byte("b"))
+		}
+	}
+	nt.settle()
+	nt.heal(old)
+	for range 3 * heartbeatTimeout {
+		nt.tickAll()
+		nt.settle()
+	}
+	if got, want := nt.nodes[old].machine, []string{"a", "b"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("the follower has %q, want %q", got, want)
+	}
+	if nt.snapshots != 0 {
+		t.Fatalf("%d snapshots were sent, want none", nt.snapshots)
 	}
 }
 
-// --- Leader sends MsgSnap to lagging follower ---
-
-func TestLeaderSendsSnapshotWhenFollowerBehindFirstIndex(t *testing.T) {
-	ms := newMemStorage()
-	// Build a state where the leader's log starts at index 100 (everything
-	// below is "compacted"). The snapshot is what the leader has to ship.
-	ms.snap = Snapshot{Metadata: SnapshotMetadata{Index: 100, Term: 2}, Data: []byte("snap")}
-	ms.entries = []Entry{{Term: 2, Index: 100}, {Term: 2, Index: 101}, {Term: 2, Index: 102}}
-
-	rn := NewRawNode(1, []uint64{1, 2}, ms)
-	// Force into leader state manually.
-	rn.term = 2
-	rn.becomeLeader()
-	// becomeLeader resets nextIndex to lastIndex+1; pretend follower 2 is way behind.
-	rn.nextIndex[2] = 50 // < firstIndex (101)
-
-	rn.sendAppend(2)
-
-	// Drain messages.
-	rd := rn.Ready()
-	var snapMsg *Message
-	for i := range rd.Messages {
-		if rd.Messages[i].Type == MsgSnap {
-			snapMsg = &rd.Messages[i]
-			break
+// While a follower is getting a snapshot, it needs no second one. If the first gets lost,
+// the leader asks again what the follower has: it may have come by the state some other
+// way, as a split can create it.
+func TestLostSnapshot(t *testing.T) {
+	for name, tc := range map[string]struct {
+		has           uint64
+		needsSnapshot bool
+	}{
+		"nothing": {0, true}, "the start of the log": {8, false},
+	} {
+		n, m := startLaggingSnapshot(t)
+		answer := Message{Type: MsgHeartbeatResp, From: 2, To: 1, Term: 2}
+		n.Step(answer)
+		if rd := n.process(); len(rd.NeedSnapshot)+len(rd.Messages) != 0 {
+			t.Fatalf("%s: the follower gets %+v and snapshots %v while one is under way", name, rd.Messages, rd.NeedSnapshot)
 		}
-	}
-	if snapMsg == nil {
-		t.Fatal("expected MsgSnap to be sent to lagging follower")
-	}
-	if snapMsg.Snapshot.Metadata.Index != 100 {
-		t.Errorf("snapshot index want 100, got %d", snapMsg.Snapshot.Metadata.Index)
-	}
-	if string(snapMsg.Snapshot.Data) != "snap" {
-		t.Errorf("snapshot data mismatch: %q", snapMsg.Snapshot.Data)
-	}
-	// Leader should have optimistically advanced nextIndex past the snapshot.
-	if rn.nextIndex[2] != 101 {
-		t.Errorf("nextIndex after MsgSnap want 101, got %d", rn.nextIndex[2])
+		n.SnapshotSent(m, false)
+		if rd := n.process(); len(rd.NeedSnapshot)+len(rd.Messages) != 0 {
+			t.Fatalf("%s: tried again without a sign of life", name)
+		}
+		n.Step(answer)
+		question := messagesTo(n.process(), 2, MsgApp)
+		if len(question) != 1 {
+			t.Fatalf("%s: got %+v, want one question", name, question)
+		}
+		n.Step(Message{Type: MsgAppResp, From: 2, To: 1, Term: 2, Index: question[0].Index, Reject: true, RejectHint: tc.has})
+		rd := n.process()
+		if got := len(rd.NeedSnapshot) > 0; got != tc.needsSnapshot {
+			t.Errorf("%s: a snapshot is needed: %v, want %v", name, got, tc.needsSnapshot)
+		}
+		if got := messagesTo(rd, 2, MsgApp); !tc.needsSnapshot && (len(got) != 1 || got[0].Index != 8) {
+			t.Errorf("%s: got %+v, want what follows on 8", name, got)
+		}
 	}
 }

@@ -21,10 +21,14 @@ var (
 	rewrite  = flag.Bool("rewrite", false, "store the results of the logic tests as the expected ones")
 )
 
-// startNode runs a cluster of one node and returns the URL for clients.
-func startNode(t *testing.T) string {
+// startNode runs a cluster of one node and returns the URL for clients. Ranges are so small
+// that tables, and most statements, are spread over several.
+func startNode(t *testing.T, maxRangeBytes int64) string {
 	t.Helper()
-	n, err := server.NewNode(server.NodeConfig{Addr: "127.0.0.1:0", SQLAddr: "127.0.0.1:0", DataDir: t.TempDir()})
+	n, err := server.NewNode(server.NodeConfig{
+		Addr: "127.0.0.1:0", SQLAddr: "127.0.0.1:0", DataDir: t.TempDir(),
+		MaxRangeBytes: maxRangeBytes,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +116,7 @@ func TestLogic(t *testing.T) {
 	}
 	url := *postgres
 	if url == "" {
-		url = startNode(t)
+		url = startNode(t, 2<<10)
 	}
 	for _, file := range files {
 		t.Run(filepath.Base(file), func(t *testing.T) {

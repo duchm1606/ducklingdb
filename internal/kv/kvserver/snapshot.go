@@ -2,126 +2,180 @@ package kvserver
 
 import (
 	"bytes"
-	"encoding/binary"
+	"context"
 	"fmt"
-	"io"
+	"iter"
+	"log"
+	"time"
 
 	"github.com/duchm1606/ducklingdb/internal/keys"
+	pb "github.com/duchm1606/ducklingdb/internal/proto"
+	"github.com/duchm1606/ducklingdb/internal/raft"
 	"github.com/duchm1606/ducklingdb/internal/storage"
 )
 
-// serializeEngineState walks the engine and writes every replicated key-value
-// pair into a length-prefixed binary blob. Node-local state (see package keys)
-// is not part of the state machine and is left out.
-//
-// Format:
-//
-//	[8 bytes: numEntries uint64 little-endian]
-//	for each entry:
-//	  [4 bytes: keyLen uint32 LE]
-//	  [4 bytes: valLen uint32 LE]
-//	  [keyLen bytes: key]
-//	  [valLen bytes: value]
-//
-// stageEngineSnapshot reads this format back.
-//
-// Note: this serializes the full current state. For large ranges, production
-// systems stream snapshots in chunks; DucklingDB's M4 keeps everything in
-// memory for simplicity. Range size in M5+ will be bounded by the 64 MB
-// split threshold, keeping snapshots tractable.
-func serializeEngineState(eng storage.Engine) ([]byte, error) {
-	iter, err := eng.NewIterator()
-	if err != nil {
-		return nil, fmt.Errorf("snapshot: new iterator: %w", err)
-	}
-	defer iter.Close()
+const (
+	snapshotChunkBytes = 1 << 20
+	snapshotTimeout    = 2 * time.Minute
+	// snapshotDelay is how long to wait after a replica did not take a snapshot, or before the
+	// first one for a new range. Most often it will need none, as it is just about to apply
+	// the split.
+	snapshotDelay = 500 * time.Millisecond
+)
 
-	var buf bytes.Buffer
-	// Reserve space for the header; we'll back-fill the count once known.
-	if _, err := buf.Write(make([]byte, 8)); err != nil {
-		return nil, err
-	}
-
-	var count uint64
-	scratch := make([]byte, 8)
-	for ok := iter.Seek([]byte{}); ok; ok = iter.Next() {
-		k := iter.Key()
-		if keys.IsLocal(k) {
-			continue
-		}
-		// Iterator-level tombstones are not surfaced as Keys here (the engine's
-		// Get/Iterator already filters them at the layer where we live), but be
-		// defensive — IsTombstone tells us whether the current entry is a
-		// deletion marker that should be excluded.
-		if iter.IsTombstone() {
-			continue
-		}
-		v := iter.Value()
-		binary.LittleEndian.PutUint32(scratch[0:4], uint32(len(k)))
-		binary.LittleEndian.PutUint32(scratch[4:8], uint32(len(v)))
-		if _, err := buf.Write(scratch); err != nil {
-			return nil, err
-		}
-		if _, err := buf.Write(k); err != nil {
-			return nil, err
-		}
-		if _, err := buf.Write(v); err != nil {
-			return nil, err
-		}
-		count++
-	}
-	// Back-fill the count.
-	out := buf.Bytes()
-	binary.LittleEndian.PutUint64(out[0:8], count)
-	return out, nil
+// sentSnapshot tells the loop what has become of a snapshot.
+type sentSnapshot struct {
+	msg raft.Message
+	err error
 }
 
-// stageEngineSnapshot adds the (key, value) pairs encoded in data to b. Keys
-// that are absent from the snapshot are untouched; see stageClearStateMachine.
-func stageEngineSnapshot(b storage.Batch, data []byte) error {
-	if len(data) < 8 {
-		return fmt.Errorf("snapshot: data too short (%d bytes)", len(data))
-	}
-	r := bytes.NewReader(data)
-	header := make([]byte, 8)
-	if _, err := io.ReadFull(r, header); err != nil {
-		return fmt.Errorf("snapshot: read header: %w", err)
-	}
-	count := binary.LittleEndian.Uint64(header)
+// incomingSnapshot is a snapshot that has been received in full.
+type incomingSnapshot struct {
+	msg     *pb.RaftMessage
+	desc    *pb.RangeDescriptor
+	entries []*pb.EngineEntry
+	done    chan error // gets the outcome
+}
 
-	scratch := make([]byte, 8)
-	for i := uint64(0); i < count; i++ {
-		if _, err := io.ReadFull(r, scratch); err != nil {
-			return fmt.Errorf("snapshot: read entry %d header: %w", i, err)
-		}
-		klen := binary.LittleEndian.Uint32(scratch[0:4])
-		vlen := binary.LittleEndian.Uint32(scratch[4:8])
-		k := make([]byte, klen)
-		if _, err := io.ReadFull(r, k); err != nil {
-			return fmt.Errorf("snapshot: read entry %d key: %w", i, err)
-		}
-		v := make([]byte, vlen)
-		if _, err := io.ReadFull(r, v); err != nil {
-			return fmt.Errorf("snapshot: read entry %d value: %w", i, err)
-		}
-		b.Put(k, v)
+// startSnapshot begins to send the state of this replica to another. It does nothing if
+// this is not a good time. Raft will ask again.
+func (r *Replica) startSnapshot(to uint64) error {
+	if time.Now().Before(r.noSnapshotTill[to]) {
+		return nil
 	}
+	select {
+	case r.store.snapshots <- struct{}{}:
+	default:
+		return nil // enough others are under way
+	}
+	release := func() { <-r.store.snapshots }
+	m, ok := r.rn.StartSnapshot(to)
+	if !ok {
+		release()
+		return nil
+	}
+	// The iterator sees the state as it is now, whatever happens later.
+	it, err := r.store.Engine.NewIterator()
+	if err != nil {
+		release()
+		return err
+	}
+	desc, node := r.Descriptor(), r.nodes[to]
+	msg := raftMessageToProto(m)
+	msg.RangeId, msg.FromNode, msg.Clock = r.rangeID, r.store.NodeID, pb.FromHLC(r.store.Clock.Now())
+	r.stopped.Go(func() {
+		defer release()
+		defer it.Close()
+		ctx, cancel := context.WithTimeout(r.ctx, snapshotTimeout)
+		defer cancel()
+		sent := sentSnapshot{msg: m, err: r.store.Transport.SendSnapshot(ctx, node, snapshotChunks(msg, desc, it))}
+		select {
+		case r.sentc <- sent:
+		case <-r.ctx.Done():
+		}
+	})
 	return nil
 }
 
-// stageClearStateMachine adds a deletion to b for every replicated key in eng, so
-// that the state afterwards is exactly what the snapshot staged next contains.
-func stageClearStateMachine(eng storage.Engine, b storage.Batch) error {
-	iter, err := eng.NewIterator()
+func (r *Replica) snapshotSent(s sentSnapshot) {
+	if s.err != nil {
+		log.Printf("%s: snapshot for node %d failed: %v", r, r.nodes[s.msg.To], s.err)
+		r.noSnapshotTill[s.msg.To] = time.Now().Add(snapshotDelay)
+	}
+	r.rn.SnapshotSent(s.msg, s.err == nil)
+}
+
+// snapshotChunks yields all that the engine has for the keys of a range.
+func snapshotChunks(msg *pb.RaftMessage, desc *pb.RangeDescriptor, it storage.Iterator) iter.Seq2[*pb.SnapshotChunk, error] {
+	return func(yield func(*pb.SnapshotChunk, error) bool) {
+		if !yield(&pb.SnapshotChunk{Message: msg, Range: desc}, nil) {
+			return
+		}
+		chunk, size := &pb.SnapshotChunk{}, 0
+		for key, value := range engineEntries(it, desc.Span()) {
+			chunk.Entries = append(chunk.Entries, &pb.EngineEntry{Key: bytes.Clone(key), Value: bytes.Clone(value)})
+			if size += len(key) + len(value); size >= snapshotChunkBytes {
+				if !yield(chunk, nil) {
+					return
+				}
+				chunk, size = &pb.SnapshotChunk{}, 0
+			}
+		}
+		if size > 0 {
+			yield(chunk, nil)
+		}
+	}
+}
+
+// engineEntries yields the pairs of the engine that make up the state of a range with
+// these keys.
+func engineEntries(it storage.Iterator, span keys.Span) iter.Seq2[[]byte, []byte] {
+	return func(yield func(key, value []byte) bool) {
+		for _, part := range span.Engine() {
+			for ok := it.Seek(part.Start); ok && part.Contains(it.Key()); ok = it.Next() {
+				if !yield(it.Key(), it.Value()) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// offerSnapshot hands a snapshot to the loop of an existing replica.
+func (r *Replica) offerSnapshot(ctx context.Context, in *incomingSnapshot) error {
+	select {
+	case r.snapshotc <- in:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-r.ctx.Done():
+		return errStopped
+	}
+}
+
+// receiveSnapshot has Raft decide about a snapshot. If it is wanted, it gets installed.
+func (r *Replica) receiveSnapshot(in *incomingSnapshot) error {
+	r.nodes[in.msg.From] = in.msg.FromNode
+	r.incoming = in
+	r.rn.Step(raftMessageFromProto(in.msg))
+	err := r.handleReady()
+	r.incoming = nil
+	in.done <- err
+	return err
+}
+
+// stageSnapshot replaces the state machine by the incoming snapshot.
+func (r *Replica) stageSnapshot(b storage.Batch, at raft.SnapshotMetadata) error {
+	it, err := r.store.Engine.NewIterator()
 	if err != nil {
 		return err
 	}
-	defer iter.Close()
+	defer it.Close()
+	// Never does a range gain keys. So nothing else can be in the way.
+	for key := range engineEntries(it, r.Descriptor().Span()) {
+		b.Delete(key)
+	}
+	size := 0
+	for _, e := range r.incoming.entries {
+		b.Put(e.Key, e.Value)
+		size += len(e.Key) + len(e.Value)
+	}
+	log.Printf("%s: installs a snapshot at index %d (%d bytes)", r, at.Index, size)
+	return stageDescriptor(b, r.incoming.desc)
+}
 
-	for ok := iter.Seek([]byte{}); ok; ok = iter.Next() {
-		if k := iter.Key(); !keys.IsLocal(k) {
-			b.Delete(k)
+// finishSnapshot is called once the snapshot is on disk.
+func (r *Replica) finishSnapshot(at raft.SnapshotMetadata) {
+	r.desc.Store(r.incoming.desc)
+	r.learnNodes(r.incoming.desc)
+	// The snapshot skips over individual entries, so whether a command we proposed at one
+	// of these indexes was committed can no longer be known.
+	for index, p := range r.pending {
+		if index <= at.Index {
+			p.done(nil, ErrAmbiguous)
+			delete(r.pending, index)
 		}
 	}
-	return nil
 }
+
+func (r *Replica) String() string { return fmt.Sprintf("node %d range %d", r.store.NodeID, r.rangeID) }

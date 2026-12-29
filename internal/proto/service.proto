@@ -77,7 +77,10 @@ service GossipService {
   rpc Gossip(stream GossipMessage) returns (stream GossipMessage) {}
 }
 
-// RaftService receives Raft protocol messages from peer replicas.
+// RaftService receives Raft protocol messages for the replicas on a node.
 service RaftService {
-  rpc Step(RaftMessage) returns (RaftMessageResponse) {}
+  rpc Step(RaftMessageBatch) returns (RaftMessageResponse) {}
+
+  // InstallSnapshot returns once the snapshot has been installed or refused.
+  rpc InstallSnapshot(stream SnapshotChunk) returns (SnapshotResponse) {}
 }

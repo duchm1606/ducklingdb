@@ -304,7 +304,7 @@ func TestMVCCScan_BasicRange(t *testing.T) {
 	MVCCPut(engine, []byte("e"), ts(10, 0), []byte("ve"), nil)
 
 	// Scan [b, d) → b, c
-	results, err := MVCCScan(engine, []byte("b"), []byte("d"), ts(20, 0), ReadOptions{})
+	results, _, err := MVCCScan(engine, []byte("b"), []byte("d"), ts(20, 0), ReadOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +328,7 @@ func TestMVCCScan_RespectsTimestamp(t *testing.T) {
 	MVCCPut(engine, []byte("b"), ts(15, 0), []byte("vb"), nil)
 
 	// Scan at t=12 → a="old", b not yet written
-	results, err := MVCCScan(engine, []byte("a"), []byte("z"), ts(12, 0), ReadOptions{})
+	results, _, err := MVCCScan(engine, []byte("a"), []byte("z"), ts(12, 0), ReadOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +337,7 @@ func TestMVCCScan_RespectsTimestamp(t *testing.T) {
 	}
 
 	// Scan at t=25 → a="new", b="vb"
-	results, err = MVCCScan(engine, []byte("a"), []byte("z"), ts(25, 0), ReadOptions{})
+	results, _, err = MVCCScan(engine, []byte("a"), []byte("z"), ts(25, 0), ReadOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +359,7 @@ func TestMVCCScan_SkipsDeletedKeys(t *testing.T) {
 	MVCCDelete(engine, []byte("b"), ts(20, 0), nil)
 
 	// Scan at t=25 → a, c (b is deleted)
-	results, err := MVCCScan(engine, []byte("a"), []byte("z"), ts(25, 0), ReadOptions{})
+	results, _, err := MVCCScan(engine, []byte("a"), []byte("z"), ts(25, 0), ReadOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +371,7 @@ func TestMVCCScan_SkipsDeletedKeys(t *testing.T) {
 	}
 
 	// Scan at t=15 → a, b, c (before the delete)
-	results, err = MVCCScan(engine, []byte("a"), []byte("z"), ts(15, 0), ReadOptions{})
+	results, _, err = MVCCScan(engine, []byte("a"), []byte("z"), ts(15, 0), ReadOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +391,7 @@ func TestMVCCScan_IntentBlocks(t *testing.T) {
 	MVCCPut(engine, []byte("b"), ts(10, 0), []byte("vb"), &TxnMeta{ID: txn1}) // intent
 
 	// Scan from T2 encounters T1's intent → error
-	_, err := MVCCScan(engine, []byte("a"), []byte("z"), ts(20, 0), ReadOptions{Txn: &txn2})
+	_, _, err := MVCCScan(engine, []byte("a"), []byte("z"), ts(20, 0), ReadOptions{Txn: &txn2})
 	if !errors.Is(err, ErrWriteIntent) {
 		t.Fatalf("expected ErrWriteIntent, got %v", err)
 	}
@@ -405,7 +405,7 @@ func TestMVCCScan_NilEnd(t *testing.T) {
 	MVCCPut(engine, []byte("z"), ts(10, 0), []byte("vz"), nil)
 
 	// nil end → scan to the end of the keyspace
-	results, err := MVCCScan(engine, []byte("a"), nil, ts(20, 0), ReadOptions{})
+	results, _, err := MVCCScan(engine, []byte("a"), nil, ts(20, 0), ReadOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -46,12 +46,12 @@ func sum(values []int) int {
 }
 
 // Clients of every node move money between accounts while one leader after another
-// goes down. The money must be conserved at any moment anyone looks. And afterwards
+// goes down. Meanwhile the ranges that hold the accounts are split again and again. The money must be conserved at any moment anyone looks. And afterwards
 // the balances must be exactly what the transfers add up to, where each of them
 // left a line in a ledger: once if it was acknowledged, and never if it failed.
 func TestTransfersKeepTheirSumWhileLeadersGoDown(t *testing.T) {
-	c := newTestCluster(t, 3)
-	waitForClusterLeader(t, c.nodes, 10*time.Second)
+	t.Parallel()
+	c := newTestCluster(t, 3, 2<<10)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
@@ -158,7 +158,7 @@ func TestTransfersKeepTheirSumWhileLeadersGoDown(t *testing.T) {
 	defer func() { stop.Store(true); cancel(); clients.Wait() }()
 	progress("at the start")
 	for round := range 3 {
-		down := c.indexOf(waitForClusterLeader(t, c.nodes, 10*time.Second))
+		down := c.leader()
 		dbs[down].Store(nil)
 		c.stop(down)
 		progress(fmt.Sprintf("round %d, node %d down", round, down+1))
@@ -211,5 +211,20 @@ func TestTransfersKeepTheirSumWhileLeadersGoDown(t *testing.T) {
 		}
 	}
 	t.Logf("%d transfers acknowledged, %d of unknown outcome, %d audits", transfers.Load(), unknown, audits.Load())
-	c.waitForIdenticalState(15 * time.Second)
+	c.waitForIdenticalState()
+
+	// All of this is worth little if the accounts were on the same range.
+	holders := map[int64]bool{}
+	ranges := c.nodes[1].Store().Replicas()
+	for _, r := range ranges {
+		for i := range numAccounts {
+			if desc := r.Descriptor(); desc.Span().Contains(accountKey(i)) {
+				holders[desc.RangeId] = true
+			}
+		}
+	}
+	if len(holders) < 3 {
+		t.Errorf("the accounts were on %d ranges in the end, want at least 3", len(holders))
+	}
+	t.Logf("there are %d ranges, and accounts on %d of them", len(ranges), len(holders))
 }
