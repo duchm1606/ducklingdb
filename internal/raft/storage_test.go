@@ -42,7 +42,7 @@ func TestLSMLogStorageAppendAndEntries(t *testing.T) {
 		{Term: 1, Index: 2, Data: []byte("b")},
 		{Term: 2, Index: 3, Data: []byte("c")},
 	}
-	if err := s.AppendEntries(entries); err != nil {
+	if err := persist(s, Ready{Entries: entries}); err != nil {
 		t.Fatal(err)
 	}
 	last, _ := s.LastIndex()
@@ -61,7 +61,7 @@ func TestLSMLogStorageAppendAndEntries(t *testing.T) {
 func TestLSMLogStorageHardState(t *testing.T) {
 	s := NewLSMLogStorage(newTestEngine(t))
 	hs := HardState{Term: 3, VotedFor: 2, Commit: 5}
-	if err := s.SaveHardState(hs); err != nil {
+	if err := persist(s, Ready{HardState: hs}); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := s.InitialState()
@@ -75,7 +75,7 @@ func TestLSMLogStorageHardState(t *testing.T) {
 
 func TestLSMLogStorageTerm(t *testing.T) {
 	s := NewLSMLogStorage(newTestEngine(t))
-	s.AppendEntries([]Entry{{Term: 2, Index: 1}, {Term: 3, Index: 2}})
+	persist(s, Ready{Entries: []Entry{{Term: 2, Index: 1}, {Term: 3, Index: 2}}})
 	term, err := s.Term(2)
 	if err != nil || term != 3 {
 		t.Fatalf("want term=3, got term=%d err=%v", term, err)

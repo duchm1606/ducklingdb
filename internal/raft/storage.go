@@ -68,12 +68,24 @@ func (s *LSMLogStorage) InitialState() (HardState, error) {
 	return hs, nil
 }
 
-func (s *LSMLogStorage) SaveHardState(hs HardState) error {
+// StageReady adds to b what rd says has to be persisted, other than a snapshot. If b
+// is not committed after that, s must no longer be used.
+func (s *LSMLogStorage) StageReady(b storage.Batch, rd Ready) error {
+	if !IsEmptyHardState(rd.HardState) {
+		if err := stageHardState(b, rd.HardState); err != nil {
+			return err
+		}
+	}
+	return s.stageEntries(b, rd.Entries)
+}
+
+func stageHardState(b storage.Batch, hs HardState) error {
 	data, err := json.Marshal(hs)
 	if err != nil {
 		return err
 	}
-	return s.eng.Put(keyRaftHardState, data)
+	b.Put(keyRaftHardState, data)
+	return nil
 }
 
 func (s *LSMLogStorage) FirstIndex() (uint64, error) {
@@ -98,7 +110,7 @@ func (s *LSMLogStorage) FirstIndex() (uint64, error) {
 // 100Hz. Since an iterator now snapshots the memtable, each of those calls also
 // copied it — turning a hot path into an O(memtable) copy.
 //
-// The cache is invalidated by anything that can change the answer: AppendEntries
+// The cache is invalidated by anything that can change the answer: stageEntries
 // raises it, Compact and SaveSnapshot invalidate it.
 func (s *LSMLogStorage) LastIndex() (uint64, error) {
 	if s.lastIdxValid {
@@ -183,18 +195,10 @@ func (s *LSMLogStorage) Entries(lo, hi uint64) ([]Entry, error) {
 	return result, nil
 }
 
-func (s *LSMLogStorage) SaveApplied(index uint64) error {
-	return s.eng.Put(keyRaftApplied, encodeIndex(index))
-}
-
 // StageApplied records index as applied in the batch that carries the effects of
 // applying it, so the two can never disagree after a crash.
 func StageApplied(b storage.Batch, index uint64) {
-	b.Put(keyRaftApplied, encodeIndex(index))
-}
-
-func encodeIndex(index uint64) []byte {
-	return binary.BigEndian.AppendUint64(nil, index)
+	b.Put(keyRaftApplied, binary.BigEndian.AppendUint64(nil, index))
 }
 
 func (s *LSMLogStorage) LoadApplied() (uint64, error) {
@@ -211,12 +215,12 @@ func (s *LSMLogStorage) LoadApplied() (uint64, error) {
 	return binary.BigEndian.Uint64(data), nil
 }
 
-// AppendEntries writes entries and makes the last of them the end of the log.
+// stageEntries writes entries and makes the last of them the end of the log.
 //
 // Anything previously stored above that index is a suffix a new leader has
 // overwritten. It is deleted in the same batch: left behind, it would come back
 // as live log the next time LastIndex is read.
-func (s *LSMLogStorage) AppendEntries(entries []Entry) error {
+func (s *LSMLogStorage) stageEntries(b storage.Batch, entries []Entry) error {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -224,7 +228,6 @@ func (s *LSMLogStorage) AppendEntries(entries []Entry) error {
 	if err != nil {
 		return err
 	}
-	b := s.eng.NewBatch()
 	for _, e := range entries {
 		data, err := json.Marshal(e)
 		if err != nil {
@@ -235,10 +238,6 @@ func (s *LSMLogStorage) AppendEntries(entries []Entry) error {
 	last := entries[len(entries)-1].Index
 	for i := last + 1; i <= oldLast; i++ {
 		b.Delete(raftLogKey(i))
-	}
-	if err := b.Commit(); err != nil {
-		s.lastIdxValid = false
-		return err
 	}
 	s.lastIdx, s.lastIdxValid = last, true
 	return nil
@@ -297,16 +296,19 @@ func (s *LSMLogStorage) SaveSnapshot(snap Snapshot) error {
 	return nil
 }
 
-// InstallSnapshot makes a snapshot received from the leader this node's entire
-// Raft state: the snapshot record, the applied index, and an empty log. It
-// commits b, in which the caller has already staged the matching state machine
-// contents, so a crash leaves either the old state or the new one and never a
-// state machine that disagrees with its log.
+// StageSnapshot makes a snapshot received from the leader this node's entire
+// Raft state: the snapshot record, the commit and applied index, and an empty log. b
+// must also contain the matching state machine contents, so a crash leaves either the
+// old state or the new one and never a state machine that disagrees with its log.
 //
 // The whole log goes, not just the part the snapshot covers. RaftLog.restore
 // only asks for an install when the local log does not match the leader's at the
 // snapshot index, which means anything above that index diverges too.
-func (s *LSMLogStorage) InstallSnapshot(b storage.Batch, snap Snapshot) error {
+func (s *LSMLogStorage) StageSnapshot(b storage.Batch, hs HardState, snap Snapshot) error {
+	hs.Commit = snap.Metadata.Index
+	if err := stageHardState(b, hs); err != nil {
+		return err
+	}
 	if err := stageSnapshotRecord(b, snap); err != nil {
 		return err
 	}
@@ -318,10 +320,7 @@ func (s *LSMLogStorage) InstallSnapshot(b storage.Batch, snap Snapshot) error {
 	for _, k := range logKeys {
 		b.Delete(k)
 	}
-	s.lastIdxValid = false
-	if err := b.Commit(); err != nil {
-		return fmt.Errorf("raft: install snapshot: %w", err)
-	}
+	s.lastIdx, s.lastIdxValid = snap.Metadata.Index, true
 	return nil
 }
 

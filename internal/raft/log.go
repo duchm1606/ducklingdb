@@ -14,7 +14,7 @@ var (
 	ErrCompacted = errors.New("raft: log compacted")
 )
 
-// LogStorage is the stable storage interface for the Raft log.
+// LogStorage is what a RawNode reads back of the state it has asked to be persisted.
 // Implemented by LSMLogStorage; also by memStorage in tests.
 type LogStorage interface {
 	InitialState() (HardState, error)
@@ -22,26 +22,12 @@ type LogStorage interface {
 	LastIndex() (uint64, error)
 	Term(index uint64) (uint64, error)
 	Entries(lo, hi uint64) ([]Entry, error)
-	AppendEntries(entries []Entry) error
-	SaveHardState(hs HardState) error
-	// SaveApplied durably records the last log index applied to the state machine.
-	// Called after every apply batch so crash recovery can replay missing entries.
-	SaveApplied(index uint64) error
-	// LoadApplied returns the last durably saved applied index (0 if never saved).
+	// LoadApplied returns the index of the last entry applied to the state machine (0
+	// if there is none).
 	LoadApplied() (uint64, error)
 	// Snapshot returns the most recent persisted snapshot, or the zero
 	// Snapshot if none exists.
 	Snapshot() (Snapshot, error)
-	// SaveSnapshot persists snap. After this returns, FirstIndex must report
-	// snap.Metadata.Index + 1 and Term(snap.Metadata.Index) must return
-	// snap.Metadata.Term. Existing log entries are not deleted; callers
-	// follow up with Compact to reclaim space.
-	SaveSnapshot(snap Snapshot) error
-	// Compact removes log entries with index ≤ compactIndex. Idempotent.
-	// Must only be called after a snapshot at compactIndex (or later) has
-	// been saved, otherwise the log would lose entries the state machine
-	// has not yet captured.
-	Compact(compactIndex uint64) error
 }
 
 // RaftLog manages the Raft log — a combination of stable entries (persisted

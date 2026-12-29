@@ -85,9 +85,8 @@ type readBatch struct {
 var (
 	// ErrNotLeader means this replica cannot serve the request, and that a
 	// rejected command was not and will not be applied, so it is safe to retry
-	// elsewhere. The server layer maps it to a typed pb.NotLeaderError (with the
-	// leader's address) so both the Batch and ExecSQL entry points surface the
-	// same redirect shape.
+	// elsewhere. The server layer maps it to a typed pb.NotLeaderError with the
+	// leader's address.
 	ErrNotLeader = raft.ErrNotLeader
 	// ErrAmbiguous means the command may or may not have been applied.
 	ErrAmbiguous = errors.New("command outcome is unknown")
@@ -410,53 +409,54 @@ func (r *Replica) handleReady() error {
 		r.updateLeadership(*rd.SoftState)
 	}
 
-	// 1. Persist HardState
-	if !raft.IsEmptyHardState(rd.HardState) {
-		if err := r.storage.SaveHardState(rd.HardState); err != nil {
-			return fmt.Errorf("save HardState: %w", err)
-		}
-	}
-
-	// 2. Install snapshot if one is pending.
-	// Order matters: snapshot before entries — the snapshot represents state
-	// up through some index, and any unstable entries above it are layered on
-	// top by Raft's normal append path.
+	// All that has to be stored goes into one atomic write, so a crash cannot expose
+	// anything in between, and the disk is waited for at most once.
+	// Only a snapshot goes first, because entries are applied on top of it.
 	if !rd.Snapshot.IsEmpty() {
-		if err := r.installSnapshot(rd.Snapshot); err != nil {
+		if err := r.installSnapshot(rd.HardState, rd.Snapshot); err != nil {
 			return fmt.Errorf("install snapshot at index %d: %w", rd.Snapshot.Metadata.Index, err)
 		}
-		log.Printf("replica %d: installed snapshot at index %d term %d (%d bytes)",
-			r.id, rd.Snapshot.Metadata.Index, rd.Snapshot.Metadata.Term,
-			len(rd.Snapshot.Data))
 	}
-
-	// 3. Persist Entries
-	if err := r.storage.AppendEntries(rd.Entries); err != nil {
-		return fmt.Errorf("append entries: %w", err)
+	b := r.engine.NewBatch()
+	if err := r.storage.StageReady(b, rd); err != nil {
+		return err
 	}
-
-	// 4. Send messages to peers
-	if len(rd.Messages) > 0 {
-		now := r.clock.Now()
-		for i := range rd.Messages {
-			rd.Messages[i].Clock = now
-		}
-		r.sendFn(rd.Messages)
-	}
-
-	// 5. Apply committed entries
-	if err := r.apply(rd.CommittedEntries); err != nil {
+	answer, err := r.apply(b, rd.CommittedEntries)
+	if err != nil {
 		return fmt.Errorf("apply: %w", err)
 	}
-
-	// 6. Advance
+	r.sendMessages(rd.Messages, true)
+	commit := b.CommitNoSync
+	if rd.MustSync {
+		commit = b.Commit
+	}
+	if err := commit(); err != nil {
+		return err
+	}
+	r.sendMessages(rd.Messages, false)
+	answer()
 	r.rn.Advance(rd)
 	r.releaseReads(rd.ReadStates)
 
-	// 7. Bound the log: snapshot past the threshold and truncate up to the safe
+	// Bound the log: snapshot past the threshold and truncate up to the safe
 	// point. Runs after Advance so it reads the post-Advance applied watermark.
 	r.maybeSnapshotAndCompact()
 	return nil
+}
+
+// sendMessages sends those of msgs that precede the sync, or the others.
+func (r *Replica) sendMessages(msgs []raft.Message, precedingSync bool) {
+	var out []raft.Message
+	now := r.clock.Now()
+	for _, m := range msgs {
+		if m.PrecedesSync() == precedingSync {
+			m.Clock = now
+			out = append(out, m)
+		}
+	}
+	if len(out) > 0 {
+		r.sendFn(out)
+	}
 }
 
 // maybeSnapshotAndCompact bounds Raft log growth. Once more than
@@ -500,9 +500,8 @@ func (r *Replica) noteSnapshot(snap raft.Snapshot) {
 }
 
 // installSnapshot replaces this replica's state machine and Raft log with the
-// leader's snapshot in one atomic batch, so there is no intermediate state for a
-// crash to expose.
-func (r *Replica) installSnapshot(snap raft.Snapshot) error {
+// leader's snapshot in one atomic write.
+func (r *Replica) installSnapshot(hs raft.HardState, snap raft.Snapshot) error {
 	b := r.engine.NewBatch()
 	if err := stageClearStateMachine(r.engine, b); err != nil {
 		return fmt.Errorf("clear: %w", err)
@@ -510,10 +509,15 @@ func (r *Replica) installSnapshot(snap raft.Snapshot) error {
 	if err := stageEngineSnapshot(b, snap.Data); err != nil {
 		return err
 	}
-	if err := r.storage.InstallSnapshot(b, snap); err != nil {
+	if err := r.storage.StageSnapshot(b, hs, snap); err != nil {
+		return err
+	}
+	if err := b.Commit(); err != nil {
 		return err
 	}
 	r.noteSnapshot(snap)
+	log.Printf("replica %d: installed snapshot at index %d term %d (%d bytes)",
+		r.id, snap.Metadata.Index, snap.Metadata.Term, len(snap.Data))
 
 	// The snapshot skips over individual entries, so whether a command we
 	// proposed at one of these indexes was committed can no longer be known.
@@ -611,19 +615,16 @@ func (r *Replica) createSnapshotOnLoop() (raft.SnapshotMetadata, error) {
 	return snap.Metadata, nil
 }
 
-// apply applies committed entries to the state machine and answers their proposers.
-//
-// The effects of all of them and the new applied index are one atomic write. So a
-// crash can neither skip nor repeat an entry, and the cost is a single fsync. The
-// last point matters for more than speed: this runs on the Ready loop, and while it
-// waits for the disk the leader sends no heartbeats.
+// apply works out what committed entries do to the state machine and adds it to b,
+// together with the new applied index. So a crash can neither skip nor repeat an
+// entry. Once b is committed, answer must be called to tell the proposers.
 //
 // The returned error means that the entries could not be applied at all, while other
 // replicas may have applied them. A command that is itself invalid is reported to
 // the proposer instead, because every replica rejects it alike.
-func (r *Replica) apply(entries []raft.Entry) error {
+func (r *Replica) apply(b storage.Batch, entries []raft.Entry) (answer func(), _ error) {
 	if len(entries) == 0 {
-		return nil
+		return func() {}, nil
 	}
 	state := lsm.NewWriteBuffer(r.engine)
 	resps := make([]*pb.BatchResponse, len(entries))
@@ -634,29 +635,30 @@ func (r *Replica) apply(entries []raft.Entry) error {
 		}
 		var cmd pb.Command
 		if err := proto.Unmarshal(entry.Data, &cmd); err != nil {
-			return fmt.Errorf("decode command at index %d: %w", entry.Index, err)
+			return nil, fmt.Errorf("decode command at index %d: %w", entry.Index, err)
 		}
 		changes := lsm.NewWriteBuffer(state)
 		resp, err := evaluate(changes, &cmd)
 		if err != nil {
-			return fmt.Errorf("execute command at index %d: %w", entry.Index, err)
+			return nil, fmt.Errorf("execute command at index %d: %w", entry.Index, err)
 		}
 		resps[i] = resp
 		if resp.Error == nil {
-			b := state.NewBatch()
-			changes.StageInto(b)
-			if err := b.Commit(); err != nil {
-				return err
+			group := state.NewBatch()
+			changes.StageInto(group)
+			if err := group.Commit(); err != nil {
+				return nil, err
 			}
 		}
 	}
-	b := r.engine.NewBatch()
 	state.StageInto(b)
 	raft.StageApplied(b, entries[len(entries)-1].Index)
-	if err := b.Commit(); err != nil {
-		return err
-	}
+	return func() { r.answer(entries, resps) }, nil
+}
 
+// answer tells the proposers of entries, which have just been applied, about the
+// outcome.
+func (r *Replica) answer(entries []raft.Entry, resps []*pb.BatchResponse) {
 	for i, entry := range entries {
 		if p, ok := r.pending[entry.Index]; ok && p.term == entry.Term {
 			p.done(resps[i], nil)
@@ -675,5 +677,4 @@ func (r *Replica) apply(entries []raft.Entry) error {
 	if l := r.leading.Load(); l != nil && l.term == term {
 		l.becomeReady()
 	}
-	return nil
 }

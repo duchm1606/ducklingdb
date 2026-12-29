@@ -814,6 +814,8 @@ func (rn *RawNode) Ready() Ready {
 		rd.Snapshot = rn.log.pendingSnapshot
 	}
 	rd.Entries = rn.log.unstableEntries()
+	// The commit index need not survive a crash. The next leader works it out again.
+	rd.MustSync = len(rd.Entries) > 0 || hs.Term != rn.prevHard.Term || hs.VotedFor != rn.prevHard.VotedFor
 	rd.Messages = rn.msgs
 	rd.CommittedEntries = rn.log.nextEntries()
 	rd.ReadStates = rn.readStates

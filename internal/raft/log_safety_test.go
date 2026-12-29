@@ -21,25 +21,28 @@ func followerWithLog(t *testing.T, term uint64, entries ...Entry) (*RawNode, *LS
 	}
 	t.Cleanup(func() { eng.Close() })
 	s := NewLSMLogStorage(eng)
-	if err := s.AppendEntries(entries); err != nil {
+	if err := persist(s, Ready{Entries: entries}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SaveHardState(HardState{Term: term}); err != nil {
+	if err := persist(s, Ready{HardState: HardState{Term: term}}); err != nil {
 		t.Fatal(err)
 	}
 	return NewRawNode(1, []uint64{1, 2, 3}, s), s
+}
+
+func persist(s *LSMLogStorage, rd Ready) error {
+	b := s.eng.NewBatch()
+	if err := s.StageReady(b, rd); err != nil {
+		return err
+	}
+	return b.Commit()
 }
 
 // drain runs one Ready cycle the way the Replica does and returns it.
 func drain(t *testing.T, rn *RawNode, s *LSMLogStorage) Ready {
 	t.Helper()
 	rd := rn.Ready()
-	if !IsEmptyHardState(rd.HardState) {
-		if err := s.SaveHardState(rd.HardState); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := s.AppendEntries(rd.Entries); err != nil {
+	if err := persist(s, rd); err != nil {
 		t.Fatal(err)
 	}
 	rn.Advance(rd)

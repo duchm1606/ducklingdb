@@ -82,7 +82,7 @@ func TestLSMLogStorageCompactDeletesLogEntries(t *testing.T) {
 		{Term: 2, Index: 4, Data: []byte("d")},
 		{Term: 2, Index: 5, Data: []byte("e")},
 	}
-	if err := s.AppendEntries(entries); err != nil {
+	if err := persist(s, Ready{Entries: entries}); err != nil {
 		t.Fatal(err)
 	}
 	// Save a snapshot at 3, then compact.
@@ -109,7 +109,7 @@ func TestLSMLogStorageCompactDeletesLogEntries(t *testing.T) {
 
 func TestLSMLogStorageCompactIdempotent(t *testing.T) {
 	s := NewLSMLogStorage(newTestEngine(t))
-	s.AppendEntries([]Entry{{Term: 1, Index: 1}, {Term: 1, Index: 2}})
+	persist(s, Ready{Entries: []Entry{{Term: 1, Index: 1}, {Term: 1, Index: 2}}})
 	s.SaveSnapshot(Snapshot{Metadata: SnapshotMetadata{Index: 2, Term: 1}})
 	if err := s.Compact(2); err != nil {
 		t.Fatal(err)
@@ -124,7 +124,7 @@ func TestLSMLogStorageLastIndexAfterCompactAll(t *testing.T) {
 	// When every log entry is compacted away, LastIndex should still report
 	// the snapshot's anchor so the Raft layer knows where the log "ends".
 	s := NewLSMLogStorage(newTestEngine(t))
-	s.AppendEntries([]Entry{{Term: 1, Index: 1}, {Term: 1, Index: 2}})
+	persist(s, Ready{Entries: []Entry{{Term: 1, Index: 1}, {Term: 1, Index: 2}}})
 	s.SaveSnapshot(Snapshot{Metadata: SnapshotMetadata{Index: 2, Term: 1}})
 	if err := s.Compact(2); err != nil {
 		t.Fatal(err)

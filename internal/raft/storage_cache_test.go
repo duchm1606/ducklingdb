@@ -48,9 +48,9 @@ func TestLastIndexCacheMatchesScan(t *testing.T) {
 
 	check("empty")
 
-	if err := s.AppendEntries([]Entry{
+	if err := persist(s, Ready{Entries: []Entry{
 		{Term: 1, Index: 1}, {Term: 1, Index: 2}, {Term: 1, Index: 3},
-	}); err != nil {
+	}}); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := s.LastIndex(); got != 3 {
@@ -59,7 +59,7 @@ func TestLastIndexCacheMatchesScan(t *testing.T) {
 	check("after append")
 
 	// Appending more must raise it.
-	if err := s.AppendEntries([]Entry{{Term: 1, Index: 4}}); err != nil {
+	if err := persist(s, Ready{Entries: []Entry{{Term: 1, Index: 4}}}); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := s.LastIndex(); got != 4 {

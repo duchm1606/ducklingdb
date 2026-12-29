@@ -173,11 +173,9 @@ func TestReplicaInstallSnapshot(t *testing.T) {
 	// Seed dst with a stale key that should be wiped on snapshot install.
 	dst.Put([]byte("stale-key"), []byte("should-be-gone"))
 	// Also seed a log entry so we can verify compaction.
-	if err := storage.AppendEntries([]raft.Entry{{Term: 1, Index: 1, Data: []byte("e1")}}); err != nil {
-		t.Fatal(err)
-	}
+	persist(t, dst, storage, raft.Ready{Entries: []raft.Entry{{Term: 1, Index: 1, Data: []byte("e1")}}}, 0)
 
-	if err := r.installSnapshot(snap); err != nil {
+	if err := r.installSnapshot(raft.HardState{Term: 3, Commit: 50}, snap); err != nil {
 		t.Fatalf("installSnapshot: %v", err)
 	}
 
@@ -407,13 +405,7 @@ func TestCreateSnapshotPersistsAndCompacts(t *testing.T) {
 		{Term: 1, Index: 2, Data: []byte("b")},
 		{Term: 1, Index: 3, Data: []byte("c")},
 	}
-	if err := storage.AppendEntries(entries); err != nil {
-		t.Fatal(err)
-	}
-	storage.SaveHardState(raft.HardState{Term: 1, Commit: 3})
-	if err := storage.SaveApplied(3); err != nil {
-		t.Fatal(err)
-	}
+	persist(t, eng, storage, raft.Ready{Entries: entries, HardState: raft.HardState{Term: 1, Commit: 3}}, 3)
 	eng.Put([]byte("user-k"), []byte("user-v"))
 
 	rn := raft.NewRawNode(1, []uint64{1}, storage)
@@ -460,4 +452,17 @@ func TestCreateSnapshotPersistsAndCompacts(t *testing.T) {
 // compile-time check: clearStateMachine is correctly typed
 var _ = func(eng storage.Engine) {
 	_ = commitStaged(eng, func(b storage.Batch) error { return stageClearStateMachine(eng, b) })
+}
+
+// persist stores Raft state as a running replica would have.
+func persist(t *testing.T, eng storage.Engine, s *raft.LSMLogStorage, rd raft.Ready, applied uint64) {
+	t.Helper()
+	b := eng.NewBatch()
+	if err := s.StageReady(b, rd); err != nil {
+		t.Fatal(err)
+	}
+	raft.StageApplied(b, applied)
+	if err := b.Commit(); err != nil {
+		t.Fatal(err)
+	}
 }

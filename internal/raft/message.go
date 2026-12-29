@@ -113,6 +113,9 @@ type SoftState struct {
 // Snapshot and CommittedEntries are mutually exclusive in a single Ready —
 // a snapshot install supersedes any pending committed entries below its index.
 type Ready struct {
+	// MustSync says that HardState and Entries have to be on disk before any message
+	// is sent, except those that PrecedesSync. If it is false, they may be lost.
+	MustSync         bool
 	SoftState        *SoftState // non-nil only on state/lead change
 	HardState        HardState
 	Snapshot         Snapshot // non-empty when the caller must install a snapshot
@@ -120,6 +123,14 @@ type Ready struct {
 	Messages         []Message
 	CommittedEntries []Entry
 	ReadStates       []ReadState // reads whose leadership check has passed
+}
+
+// PrecedesSync reports whether m may be sent before the state that led to it is on
+// disk. That is so for what a leader sends (Raft thesis §10.2.1): whether an entry is
+// safe is decided by a quorum of nodes that have it on disk, and until the leader has,
+// it is just not one of them. Other messages are promises to remember something.
+func (m Message) PrecedesSync() bool {
+	return m.Type == MsgApp || m.Type == MsgHeartbeat || m.Type == MsgSnap
 }
 
 // ReadState reports that the read requested as Seq may be served once the state
